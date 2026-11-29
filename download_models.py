@@ -1,4 +1,3 @@
-
 """Download the project's local model assets.
 
 Run from the repository root after installing requirements.txt.
@@ -9,7 +8,7 @@ Requirements:
 Notes:
     - Qwen is downloaded from Hugging Face.
     - YOLO11n is exported to NCNN if not already available.
-    - SmolVLM is downloaded and managed by Ollama.
+    - VLM is downloaded and managed by Ollama.
     - DeepSeek uses a cloud API and requires no local weights.
 """
 
@@ -19,6 +18,8 @@ import sys
 import shutil
 
 from huggingface_hub import hf_hub_download, list_repo_files
+
+from toolbar import config
 
 
 # ==================================
@@ -130,12 +131,10 @@ def prepare_yolo():
 
 
 # ==================================
-# 3. Download SmolVLM via Ollama
+# 3. Download VLMs via Ollama
 # ==================================
 
-def download_smolvlm():
-
-    model = "ahmadwaqar/smolvlm2-256m-video:q8_0"
+def download_vlm():
 
     print("Checking Ollama installation...")
 
@@ -169,7 +168,7 @@ def download_smolvlm():
 
     print(f"Ollama found: {ollama_path}")
 
-    # Check whether the model already exists
+    # Check installed models
     result = subprocess.run(
         [ollama_path, "list"],
         capture_output=True,
@@ -185,18 +184,21 @@ def download_smolvlm():
         if line.strip()
     ]
 
-    if model in installed_models:
-        print(f"SmolVLM already exists: {model}")
-        return
+    # Download all configured VLM models
+    for model in config.VLM_COMPARISON_MODELS:
 
-    print(f"Pulling SmolVLM: {model}")
+        if model in installed_models:
+            print(f"VLM already exists: {model}")
+            continue
 
-    subprocess.run(
-        [ollama_path, "pull", model],
-        check=True,
-    )
+        print(f"Pulling VLM: {model}")
 
-    print(f"SmolVLM ready: {model}")
+        subprocess.run(
+            [ollama_path, "pull", model],
+            check=True,
+        )
+
+        print(f"VLM ready: {model}")
 
 
 # ==================================
@@ -212,7 +214,7 @@ def main():
     tasks = [
         ("Qwen", download_qwen),
         ("YOLO", prepare_yolo),
-        ("SmolVLM", download_smolvlm),
+        ("VLM", download_vlm),
     ]
 
     for label, fn in tasks:

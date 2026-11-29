@@ -1,4 +1,3 @@
-
 from pathlib import Path
 
 # ==============================
@@ -60,7 +59,17 @@ YOLO_IMAGE_OUTPUT_DIR = YOLO_OUTPUT_DIR / "images"
 # VLM Configuration
 # ==============================
 
-VLM_MODEL = "ahmadwaqar/smolvlm2-256m-video:q8_0"
+VLM_COMPARISON_MODELS = (
+    "ahmadwaqar/smolvlm2-256m-video:q8_0",  # [0] SmolVLM2 256M (278 MB)
+    "qwen3-vl:2b-instruct",                 # [1] Qwen3-VL 2B  (1.9 GB)
+    "qwen3-vl:4b-instruct",                 # [2] Qwen3-VL 4B  (~3.3 GB)
+)
+
+# Select the active VLM:
+# [0] SmolVLM2 256M
+# [1] Qwen3-VL 2B
+# [2] Qwen3-VL 4B
+VLM_MODEL = VLM_COMPARISON_MODELS[2]
 
 OLLAMA_HOST = "http://localhost:11434"
 
