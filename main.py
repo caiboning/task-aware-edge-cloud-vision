@@ -5,7 +5,7 @@ from toolbar import config
 
 
 # Edit these values before running the paired comparison.
-IMAGE_DIR = config.DATA_DIR / "images_test"
+IMAGE_DIR = config.DATA_DIR / "images_test_all"
 OUTPUT_DIR = config.OUTPUT_DIR / "images_test_result"
 PIPELINE_REPORT_NAME = "results"
 BASELINE_REPORT_NAME = "baseline"
