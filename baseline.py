@@ -1,6 +1,5 @@
 import argparse
 import json
-import re
 import time
 
 from datetime import datetime
@@ -10,7 +9,7 @@ from models.DEEPSEEK.deepseek import DEEPSEEK_MODEL, ask_deepseek
 from toolbar import config
 from toolbar.logger import get_logger
 from toolbar.profiler import collect_stage_profiles, cloud_body_sizes
-from toolbar.router import asks_for_ocr
+from toolbar.router import asks_for_ocr, parse_presence_answer
 
 
 logger = get_logger()
@@ -111,23 +110,6 @@ def _targeted_question_target(question, pipeline_result):
         return None
 
     return target, task_kind
-
-
-def _parse_presence_answer(answer):
-    match = re.match(
-        r"^\s*(yes|no|uncertain)\b",
-        str(answer),
-        re.IGNORECASE
-    )
-    if not match:
-        return None
-
-    value = match.group(1).lower()
-    if value == "yes":
-        return True
-    if value == "no":
-        return False
-    return None
 
 
 def write_report(results, summary, report_path):
@@ -274,7 +256,7 @@ def run_baseline(
                     call_latencies.append(latency)
                     call_request_bytes.append(request_size)
 
-                    target_is_visible = _parse_presence_answer(
+                    target_is_visible = parse_presence_answer(
                         existence_check_answer
                     )
                     if target_is_visible is False:

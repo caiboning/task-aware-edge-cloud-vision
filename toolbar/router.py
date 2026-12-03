@@ -81,6 +81,23 @@ def contains_phrase(text, phrase):
     return re.search(pattern, text) is not None
 
 
+def parse_presence_answer(answer):
+    match = re.match(
+        r"^\s*(yes|no|uncertain)\b",
+        str(answer),
+        re.IGNORECASE
+    )
+    if not match:
+        return None
+
+    value = match.group(1).lower()
+    if value == "yes":
+        return True
+    if value == "no":
+        return False
+    return None
+
+
 def asks_for_ocr(question):
     return bool(OCR_INTENT_PATTERN.search(str(question or "")))
 

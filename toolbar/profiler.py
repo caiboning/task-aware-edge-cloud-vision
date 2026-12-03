@@ -146,7 +146,7 @@ def profile_pipeline(function):
             for task in result["task_results"]
         )
         expected_local_calls = sum(
-            task["route"] == "FULL_IMAGE" for task in result["task_results"]
+            task.get("vlm_calls", task["route"] == "FULL_IMAGE") for task in result["task_results"]
         )
 
         request_bytes, response_bytes = cloud_body_sizes(

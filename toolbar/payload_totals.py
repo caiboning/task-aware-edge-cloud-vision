@@ -387,7 +387,7 @@ def measure(result, profiles, label="pipeline"):
             ),
 
             "smolvlm_inference": sum(
-                task.get("route") == "FULL_IMAGE"
+                task.get("vlm_calls", task.get("route") == "FULL_IMAGE")
                 for task in tasks
             ),
         }

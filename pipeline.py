@@ -14,7 +14,7 @@ from toolbar.logger import get_logger
 from toolbar.profiler import profile_pipeline
 from toolbar.model_profiles import ncnn_profile
 from toolbar.payload_totals import model_key, yolo_run_groups
-from toolbar.router import route_task
+from toolbar.router import parse_presence_answer, route_task
 from toolbar.crop import generate_crops
 from toolbar.detection_answer import (
     answer_detection,
@@ -518,6 +518,8 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
         task_type = decision["task_type"]
 
         task_status = "SUCCESS"
+        vlm_calls = 0
+        presence_answer = None
         current_crop_path = None
         current_used_image = "NONE"
 
@@ -692,16 +694,35 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
                         "with a short color description or 'unclear'."
                     )
 
-                vlm_call_start = time.perf_counter()
-                answer_part, latency = ask_vlm(
-                    target_image,
-                    vlm_question
-                )
-                vlm_preparation_latency += max(
-                    0.0,
-                    time.perf_counter() - vlm_call_start - latency
-                )
-                vlm_latency += latency
+                target = str(decision.get("target") or "").strip()
+                has_target = target.casefold() not in {
+                    "", "image", "picture", "scene", "photo", "object", "null", "none",
+                }
+                prompts = [vlm_question]
+                if decision["semantic_type"] == "attribute" and has_target:
+                    prompts.insert(0, (
+                        f"Is the target '{target}' clearly visible in the image? "
+                        "Reply with exactly YES, NO, or UNCERTAIN."
+                    ))
+
+                for prompt in prompts:
+                    vlm_call_start = time.perf_counter()
+                    answer_part, latency = ask_vlm(target_image, prompt)
+                    vlm_preparation_latency += max(
+                        0.0, time.perf_counter() - vlm_call_start - latency
+                    )
+                    vlm_latency += latency
+                    vlm_calls += 1
+
+                    if len(prompts) == 2 and vlm_calls == 1:
+                        presence_answer = answer_part
+                        visible = parse_presence_answer(presence_answer)
+                        if visible is False:
+                            answer_part = f"No {target} is visible."
+                            break
+                        if visible is None:
+                            answer_part = f"Unclear whether the {target} is visible."
+                            break
 
         # --------------------------
         # Validate Task Answer
@@ -730,7 +751,9 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
             "answer": answer_part,
             "status": task_status,
             "used_image": current_used_image,
-            "used_crop_path": current_crop_path
+            "used_crop_path": current_crop_path,
+            "vlm_calls": vlm_calls,
+            "vlm_presence_answer": presence_answer,
         })
 
     # --------------------------
