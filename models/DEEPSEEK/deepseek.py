@@ -79,7 +79,9 @@ def ask_deepseek(
                 "content": (
                     "You are a visual question answering assistant. "
                     "Always answer in English, regardless of the language "
-                    "used in the question."
+                    "used in the question, except when transcribing text. "
+                    "For transcription, preserve the original language "
+                    "without translation."
                 )
             },
             {

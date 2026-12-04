@@ -106,7 +106,7 @@ def _targeted_question_target(question, pipeline_result):
         or planned_task.get("target")
     )
     target = str(target or "").strip()
-    if target.casefold() in {"", "image", "scene", "null", "none"}:
+    if target.casefold() in {"", ".", "image", "scene", "null", "none"}:
         return None
 
     return target, task_kind
@@ -266,10 +266,8 @@ def run_baseline(
                             followup_question = (
                                 f"Read only text physically written on the "
                                 f"target '{target}' in the image. Do not read "
-                                "text on other objects or guess. If the target "
-                                "has no readable text, answer exactly "
-                                f"'No readable text on the {target}.' "
-                                "Otherwise, reply with only the transcribed text."
+                                "text on other objects. "
+                                + config.OCR_PROMPT
                             )
                         else:
                             followup_question = (
@@ -294,9 +292,13 @@ def run_baseline(
                             f"visible; {targeted_task_kind.upper()} was skipped."
                         )
                 else:
+                    cloud_question = question
+                    if asks_for_ocr(question):
+                        cloud_question += "\n\n" + config.OCR_PROMPT
+
                     answer, latency, request_size = ask_deepseek(
                         image_path,
-                        question,
+                        cloud_question,
                         return_request_bytes=True
                     )
                     cloud_calls += 1

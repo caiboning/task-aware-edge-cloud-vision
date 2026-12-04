@@ -76,6 +76,22 @@ VLM_NUM_CTX = 2048
 VLM_REPEAT_PENALTY = 1.15
 
 # ==============================
+# OCR Configuration
+# ==============================
+
+OCR_PROMPT = (
+    "Return only complete, meaningful text clearly readable in the requested "
+    "region. Include complete words in any language and clearly identifiable "
+    "standalone brands, abbreviations, numbers, or identifiers. "
+    "Ignore isolated characters and incomplete word fragments caused by blur, "
+    "occlusion, or cropping. Do not guess or reconstruct missing characters. "
+    "Preserve the original language without translation. "
+    "If no complete meaningful text can be reliably recognized, "
+    "reply exactly: 'No readable text.' "
+    "Return only the recognized text without explanations."
+)
+
+# ==============================
 # Image Processing
 # ==============================
 

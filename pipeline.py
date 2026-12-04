@@ -1,4 +1,3 @@
-
 import json
 import re
 import time
@@ -658,6 +657,9 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None, routi
                     f"Original question: {question}"
                 )
 
+            if decision["semantic_type"] == "ocr":
+                cloud_question += "\n\n" + config.OCR_PROMPT
+
             cloud_call_start = time.perf_counter()
             answer_part, latency, request_body_bytes = ask_deepseek(
                 image,
@@ -712,8 +714,8 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None, routi
                     cloud_question = (
                         f"Read only clearly visible text on the {target_class} "
                         "in the provided image. Ignore text outside the target. "
-                        "Do not describe the image or infer unreadable text. "
-                        "If no text on the target is readable, say so."
+                        f"Original question: {question}\n\n"
+                        + config.OCR_PROMPT
                     )
                 elif (
                     decision["semantic_type"] == "attribute"
@@ -771,12 +773,7 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None, routi
                     )
 
                 if decision["semantic_type"] == "ocr":
-                    vlm_question = (
-                        "Transcribe only text that is clearly readable "
-                        "in the image. Do not describe the image or infer "
-                        "unreadable text. If there is no readable text, reply exactly: "
-                        "\"No readable text is visible in the image.\""
-                    )
+                    vlm_question += "\n\n" + config.OCR_PROMPT
                 elif (
                     decision["semantic_type"] == "attribute"
                     and (
