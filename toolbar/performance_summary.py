@@ -1,0 +1,466 @@
+"""Aggregate observed performance without mixing devices or execution paths."""
+
+import json
+import math
+from collections import Counter, defaultdict
+from statistics import mean
+
+from toolbar import config
+from toolbar.payload_totals import model_key
+
+
+MODEL_BACKENDS = {
+    "qwen_classification": "llama.cpp",
+    "yolo_detection": "ncnn",
+    "smolvlm_inference": "ollama",
+    "deepseek_cloud_inference": "http_api",
+}
+
+PAYLOAD_FIELDS = (
+    "static_payload_bytes",
+    "runtime_payload_bytes",
+    "network_payload_bytes",
+    "total_payload_bytes",
+)
+
+
+# ==============================
+# Numeric Utilities
+# ==============================
+
+def valid_number(value):
+    return (
+        type(value) in (int, float)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def summarize(values):
+    values = sorted(
+        value for value in values
+        if valid_number(value)
+    )
+
+    if not values:
+        return {
+            "count": 0,
+            "mean": None,
+            "p95": None,
+            "max": None,
+        }
+
+    return {
+        "count": len(values),
+        "mean": mean(values),
+        "p95": values[math.ceil(0.95 * len(values)) - 1],
+        "max": values[-1],
+    }
+
+
+# ==============================
+# Model Identification
+# ==============================
+
+def stage_identity(stage):
+    name = stage.get("stage")
+
+    if name not in MODEL_BACKENDS:
+        return None
+
+    model = (
+        stage.get("model")
+        if name == "deepseek_cloud_inference"
+        else model_key(stage)
+    )
+
+    backend = (
+        stage.get("inference_backend")
+        or MODEL_BACKENDS[name]
+    )
+
+    if not model or model in {"UNKNOWN_VLM", "SmolVLM"}:
+        return None
+
+    return model, backend
+
+
+# ==============================
+# Route Performance
+# ==============================
+
+def aggregate_routes(runs):
+    groups = defaultdict(list)
+
+    counts = Counter(
+        run.get("run_id") for run in runs
+    )
+
+    for run in runs:
+        task = run.get("task_type")
+
+        # Exclude ambiguous, legacy, and multi-task records.
+        if (
+            not run.get("run_id")
+            or counts[run["run_id"]] != 1
+            or not run.get("device_id")
+            or not task
+            or run.get("task_types") != [task]
+            or not run.get("route")
+            or type(run.get("classification_reused")) is not bool
+        ):
+            continue
+
+        stages = [
+            s for s in run.get("stages", [])
+            if s.get("stage") in MODEL_BACKENDS
+            and s.get("stage") != "qwen_classification"
+        ]
+
+        models = [
+            stage_identity(s) for s in stages
+        ]
+
+        if not models or any(m is None for m in models):
+            continue
+
+        key = (
+            run["device_id"],
+            task,
+            run["route"],
+            tuple(sorted(set(models))),
+        )
+
+        groups[key].append(run)
+
+    profiles = []
+
+    for (device, task, route, models), records in groups.items():
+
+        successful = [
+            r for r in records
+            if r.get("status") == "SUCCESS"
+        ]
+
+        full = [
+            r for r in successful
+            if not r["classification_reused"]
+        ]
+
+        comparisons = [
+            r for r in successful
+            if r["classification_reused"]
+        ]
+
+        # Keep agreement with different reference models separate.
+        agreements = defaultdict(list)
+
+        for run in successful:
+            evaluation = run.get("evaluation") or {}
+
+            references = tuple(sorted(set(
+                evaluation.get("reference_models") or []
+            )))
+
+            score = evaluation.get("agreement")
+
+            if (
+                references
+                and evaluation.get("metric") == "cloud_agreement"
+                and evaluation.get("quality_profile_eligible") is True
+                and score in (0, 1)
+                and score is not None
+            ):
+                agreements[references].append(int(score))
+
+        # Aggregate model-stage latency once per request.
+        stage_latencies = defaultdict(list)
+
+        for run in successful:
+            per_run = defaultdict(list)
+
+            for stage in run.get("stages", []):
+                identity = stage_identity(stage)
+
+                if identity:
+                    per_run[
+                        (stage["stage"], *identity)
+                    ].append(stage.get("latency_ms"))
+
+            for key, values in per_run.items():
+                if all(valid_number(v) for v in values):
+                    stage_latencies[key].append(sum(values))
+
+        profiles.append({
+            "device_id": device,
+            "task_type": task,
+            "route": route,
+
+            "models": [
+                {
+                    "model_id": m,
+                    "inference_backend": b,
+                }
+                for m, b in models
+            ],
+
+            "run_count": len(records),
+            "success_count": len(successful),
+
+            "end_to_end_latency_ms": summarize(
+                r.get("summary", {}).get("total_latency_ms")
+                for r in full
+            ),
+
+            # Comparison runs reuse classification results.
+            # Their latency is not full end-to-end latency.
+            "comparison_latency_ms": summarize(
+                r.get("summary", {}).get("total_latency_ms")
+                for r in comparisons
+            ),
+
+            "stage_latency_ms": [
+                {
+                    "stage": stage,
+                    "model_id": model,
+                    "inference_backend": backend,
+                    **summarize(values),
+                }
+                for (stage, model, backend), values
+                in stage_latencies.items()
+            ],
+
+            "cloud_agreement": [
+                {
+                    "reference_models": list(ref),
+                    "count": len(scores),
+                    "rate": mean(scores),
+                }
+                for ref, scores in agreements.items()
+            ],
+
+            "payload": {
+                field: summarize(
+                    (r.get("payload_metrics") or {}).get(field)
+                    for r in successful
+                )
+                for field in PAYLOAD_FIELDS
+            },
+        })
+
+    return profiles
+
+
+# ==============================
+# Memory Performance
+# ==============================
+
+def memory_observation(records):
+    before = records[0].get(
+        "system_available_before_bytes"
+    )
+
+    minima = [
+        r.get("system_available_min_bytes")
+        for r in records
+    ]
+
+    if not all(
+        valid_number(v)
+        for v in [before, *minima]
+    ):
+        return None
+
+    # Endpoint-only measurements are insufficient for peak estimation.
+    if not any(
+        (r.get("system_memory_intermediate_sample_count") or 0) > 0
+        for r in records
+    ):
+        return None
+
+    # Do not add peaks from multiple stages.
+    return max(0, before - min(minima))
+
+
+def aggregate_memory(stages):
+    benchmarks = defaultdict(list)
+
+    for stage in stages:
+        key = tuple(
+            stage.get(k)
+            for k in (
+                "device_id",
+                "model",
+                "inference_backend",
+                "benchmark_id",
+                "question",
+            )
+        )
+
+        if (
+            all(key)
+            and stage.get("system_memory_scope") == "system_available_ram"
+        ):
+            benchmarks[key].append(stage)
+
+    groups = defaultdict(list)
+
+    for (
+        device,
+        model,
+        backend,
+        _,
+        question,
+    ), records in benchmarks.items():
+
+        phases = defaultdict(list)
+
+        for record in records:
+            phases[
+                (record.get("stage"), record.get("phase"))
+            ].append(record)
+
+        def one(stage, phase=None):
+            matches = phases[(stage, phase)]
+
+            return (
+                matches[0]
+                if len(matches) == 1
+                else None
+            )
+
+        def add(state, *window):
+            if all(r is not None for r in window):
+                groups[
+                    (device, model, backend, question, state)
+                ].append(memory_observation(window))
+
+        if backend == "ollama":
+            record = one("smolvlm_resources")
+
+            if record:
+                state = {
+                    "loaded": "warm",
+                    "not_loaded": "cold",
+                }.get(record.get("model_residency_before"))
+
+                if state:
+                    add(state, record)
+
+        elif backend == "ncnn":
+            add(
+                "cold",
+                one("yolo_constructor"),
+                one("yolo_detection_resources", "first_prediction"),
+            )
+
+            add(
+                "warm",
+                one("yolo_detection_resources", "subsequent_prediction"),
+            )
+
+        elif backend == "llama.cpp":
+            add(
+                "cold",
+                one("qwen_model_loading"),
+                one("qwen_classification_resources"),
+            )
+
+            add(
+                "warm",
+                one("qwen_classification_resources"),
+            )
+
+    return [
+        {
+            "device_id": d,
+            "model_id": m,
+            "inference_backend": b,
+            "benchmark_question": q,
+            "model_state": state,
+            "memory_scope": "system_available_ram",
+            "observed_additional_memory_bytes": summarize(values),
+            "benchmark_count": len(values),
+        }
+        for (d, m, b, q, state), values in groups.items()
+    ]
+
+
+# ==============================
+# Performance Profile
+# ==============================
+
+def build_performance_profiles(data=None):
+    if data is None:
+        path = config.OUTPUT_DIR / "model_profiles.json"
+
+        if not path.is_file():
+            return {
+                "routes": [],
+                "memory": [],
+            }
+
+        data = json.loads(
+            path.read_text(encoding="utf-8-sig")
+        )
+
+    return {
+        "routes": aggregate_routes(
+            data.get("pipeline_runs", [])
+        ),
+
+        "memory": aggregate_memory(
+            data.get("stage_profiles", [])
+        ),
+    }
+
+
+# ==============================
+# Router Query Interface
+# ==============================
+
+def query_routes(profiles, device_id, task_type):
+    return [
+        p for p in profiles["routes"]
+        if p["device_id"] == device_id
+        and p["task_type"] == task_type
+    ]
+
+
+def query_memory(
+    profiles,
+    device_id,
+    model_id,
+    backend,
+    question,
+    model_state,
+):
+    return [
+        p for p in profiles["memory"]
+        if (
+            p["device_id"],
+            p["model_id"],
+            p["inference_backend"],
+            p["benchmark_question"],
+            p["model_state"],
+        ) == (
+            device_id,
+            model_id,
+            backend,
+            question,
+            model_state,
+        )
+    ]
+
+
+# ==============================
+# Standalone Test
+# ==============================
+
+if __name__ == "__main__":
+    print(
+        json.dumps(
+            build_performance_profiles(),
+            indent=4
+        )
+    )

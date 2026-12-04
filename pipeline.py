@@ -344,8 +344,66 @@ def save_crops(crops, relative_path):
 # ==============================
 # Main Pipeline
 # ==============================
+def create_routing_context(*, network_available=None, allow_unverified_cloud=False):
+    """Prepare a fixed performance snapshot outside timed inference."""
+    from toolbar.model_profiles import refresh_profiles
+    from toolbar.performance_summary import build_performance_profiles
+
+    return {
+        "model_profiles": refresh_profiles(),
+        "performance_profiles": build_performance_profiles(),
+        "network_available": network_available,
+        "allow_unverified_cloud": allow_unverified_cloud,
+    }
+
+
+def choose_device_route(decision, question, context):
+    """Select a route before loading or executing its answering model."""
+    import os
+    from toolbar.device_profiles import collect_device_profile
+    from toolbar.model_selection import select_model
+    from toolbar.profiler import json_size_bytes, save_stage_profile
+
+    started = time.perf_counter()
+    device = collect_device_profile()
+
+    device["network"]["available"] = context.get("network_available")
+
+    if not os.getenv("DEEPSEEK_API_KEY"):
+        device["constraints"]["cloud_allowed"] = False
+
+    inputs = {
+        "decision": decision,
+        "model_profiles": context["model_profiles"],
+        "device_profile": device,
+        "performance_profiles": context["performance_profiles"],
+        "question": question,
+        "reference_model": DEEPSEEK_MODEL,
+        "allow_unverified_cloud": context.get("allow_unverified_cloud", False),
+    }
+
+    selection = select_model(**inputs)
+
+    input_bytes = json_size_bytes(inputs)
+    output_bytes = json_size_bytes(selection)
+
+    save_stage_profile({
+        "stage": "device_router_decision",
+        "input_payload_bytes": input_bytes,
+        "output_payload_bytes": output_bytes,
+        "latency_ms": round((time.perf_counter() - started) * 1000, 3),
+        "selection": selection,
+    })
+
+    if selection["selected_candidate"] is None:
+        logger.warning("DEVICE ROUTING | %s", json.dumps(selection))
+        raise RuntimeError(selection["selection_status"])
+
+    return selection
+
+
 @profile_pipeline
-def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
+def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None, routing_context=None):
     """
     Pipeline:
 
@@ -356,6 +414,9 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
         5. Answer with YOLO, SmolVLM, or DeepSeek
         6. Metrics
     """
+
+    if routing_context is not None and (yolo_model is not None or task_plan is not None):
+        raise ValueError("Device-aware routing cannot reuse a task plan or force a YOLO model.")
 
     image_path = Path(image_path).resolve()
     total_start = time.perf_counter()
@@ -401,6 +462,46 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
         route_task(task, question=question)
         for task in task_plan["tasks"]
     ]
+
+    selection = None
+    vlm_model_id = None
+
+    if routing_context is not None:
+        if len(decisions) != 1:
+            raise ValueError("Device-aware routing currently requires one semantic task.")
+
+        decision = decisions[0]
+        selection = choose_device_route(decision, question, routing_context)
+        selected = selection["selected_candidate"]
+
+        decision["requested_route"] = decision["route"]
+        decision["route"] = selected["route"]
+
+        for model in selected["models"]:
+            model_id = model["model_id"]
+            backend = model["inference_backend"]
+
+            if backend == "ncnn":
+                paths = (config.YOLO_MODEL, *config.YOLO_COMPARISON_MODELS)
+
+                matches = [
+                    p for p in paths
+                    if model_key({
+                        "stage": "yolo_detection",
+                        "model": p.name
+                    }) == model_id
+                ]
+
+                if len(matches) != 1:
+                    raise RuntimeError(f"No unique YOLO path for {model_id}")
+
+                yolo_model = matches[0]
+
+            elif backend == "ollama":
+                vlm_model_id = model_id
+
+            elif backend == "http_api" and model_id != DEEPSEEK_MODEL:
+                raise RuntimeError(f"Cloud model does not match configured API model: {model_id}")
 
     router_latency = (
         time.perf_counter() - router_start
@@ -594,6 +695,9 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
 
                 else:
 
+                    if routing_context is not None:
+                        raise RuntimeError("Selected crop unavailable; unverified route change blocked.")
+
                     logger.warning(
                         "ROUTE FALLBACK | Image: %s | "
                         "Target: %s | Using FULL_IMAGE",
@@ -707,7 +811,14 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
 
                 for prompt in prompts:
                     vlm_call_start = time.perf_counter()
-                    answer_part, latency = ask_vlm(target_image, prompt)
+                    if vlm_model_id is None:
+                        answer_part, latency = ask_vlm(target_image, prompt)
+                    else:
+                        answer_part, latency = ask_vlm(
+                            target_image,
+                            prompt,
+                            model_id=vlm_model_id
+                        )
                     vlm_preparation_latency += max(
                         0.0, time.perf_counter() - vlm_call_start - latency
                     )
@@ -735,6 +846,14 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
 
         used_models = route_models(requested, route)
 
+        if selection is not None:
+            used_models = [
+                model["model_id"]
+                for model in selection["selected_candidate"]["models"]
+                if route != "DETECTIONS"
+                or model["inference_backend"] != "http_api"
+            ]
+
         if current_used_image != "NONE":
             used_image = current_used_image
 
@@ -745,7 +864,8 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
             "task_type": task_type,
             "semantic_type": decision["semantic_type"],
             "route": route,
-            "requested_route": requested,
+            "requested_route": decision.get("requested_route", requested),
+            "execution_route": requested,
             "models": used_models,
             "target_class": target_class,
             "answer": answer_part,
@@ -898,6 +1018,8 @@ def run_pipeline(image_path, question, *, yolo_model=None, task_plan=None):
         "question": question,
         "task_plan": task_plan,
         "decisions": decisions,
+        "routing_strategy": "device_aware" if routing_context is not None else "fixed",
+        "device_selection": selection,
         "task_results": task_results,
         "answer": answer,
         "requested_route": requested_route,
@@ -979,7 +1101,9 @@ def compare_yolo_models(image_path, question, result):
     return comparisons
 
 
-def run_batch(question, image_paths, report_name="results"):
+def run_batch(question, image_paths, report_name="results", *, routing_context=None, compare_models=True):
+    if routing_context is not None and compare_models:
+        raise ValueError("Device-aware routing cannot run YOLO comparisons.")
     image_paths = list(image_paths)
     report_path = get_report_path(report_name)
     question = question.strip() if question else ""
@@ -992,7 +1116,9 @@ def run_batch(question, image_paths, report_name="results"):
         return
 
     print(f"\nFound {len(image_paths)} images.")
-    print("YOLO models:", ", ".join(
+    print("Routing strategy:", "device_aware" if routing_context is not None else "fixed")
+    print("YOLO comparisons:", compare_models)
+    print("Configured YOLO candidates:", ", ".join(
         path.name for path in (config.YOLO_MODEL, *config.YOLO_COMPARISON_MODELS)
     ))
     print("VLM Model:", config.VLM_MODEL)
@@ -1047,10 +1173,11 @@ def run_batch(question, image_paths, report_name="results"):
 
             result = run_pipeline(
                 image_path,
-                question
+                question,
+                **({"routing_context": routing_context} if routing_context is not None else {})
             )
 
-            if result["yolo_model"]:
+            if compare_models and result["yolo_model"]:
                 result["yolo_comparisons"] = compare_yolo_models(
                     image_path, question, result
                 )
@@ -1099,7 +1226,7 @@ def run_batch(question, image_paths, report_name="results"):
             )
             print(format_total_payload(result["metrics"]))
             if result["yolo_model"]:
-                for model_result in (result, *result["yolo_comparisons"]):
+                for model_result in (result, *result.get("yolo_comparisons", [])):
                     print("\n".join(yolo_result_lines(model_result)))
 
         except Exception as e:

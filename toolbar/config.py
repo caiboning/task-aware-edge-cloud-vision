@@ -60,18 +60,13 @@ YOLO_IMAGE_OUTPUT_DIR = YOLO_OUTPUT_DIR / "images"
 # ==============================
 
 VLM_COMPARISON_MODELS = (
-    "ahmadwaqar/smolvlm2-256m-video:q8_0",  # [0] SmolVLM2 256M (278 MB)
-    "qwen3-vl:2b-instruct",                 # [1] Qwen3-VL 2B  (1.9 GB)
-    "qwen3-vl:4b-instruct",                 # [2] Qwen3-VL 4B  (~3.3 GB)
-    "qwen3-vl:8b-instruct",                 # [3] Qwen3-VL 8B  (6.2 GB)
+    "qwen3-vl:2b-instruct",
+    "qwen3-vl:4b-instruct",
+    "qwen3-vl:8b-instruct",
 )
 
-# Select the active VLM:
-# [0] SmolVLM2 256M
-# [1] Qwen3-VL 2B
-# [2] Qwen3-VL 4B
-# [3] Qwen3-VL 8B
-VLM_MODEL = VLM_COMPARISON_MODELS[3]
+# Select the active VLM for fixed routing.
+VLM_MODEL = "qwen3-vl:4b-instruct"
 
 OLLAMA_HOST = "http://localhost:11434"
 
@@ -104,3 +99,21 @@ CROP_SAME_CLASS_ONLY = True
 BENCHMARK_OUTPUT = (
     OUTPUT_DIR / "benchmark_results.json"
 )
+
+# ==============================
+# Device-aware Routing Configuration
+# ==============================
+
+# Maximum end-to-end latency per request.
+# None disables the hard latency constraint.
+ROUTING_LATENCY_BUDGET_MS = None
+
+# Fraction of available system memory reserved as headroom.
+ROUTING_MEMORY_HEADROOM_RATIO = 0.10
+
+# Minimum historical task agreement, expressed from 0.0 to 1.0.
+# None disables the minimum agreement constraint.
+ROUTING_MINIMUM_AGREEMENT = None
+
+# Allow cloud routing when local candidates are unsuitable.
+ROUTING_CLOUD_ALLOWED = True

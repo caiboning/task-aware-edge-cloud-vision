@@ -37,6 +37,11 @@ LOCAL_FIELDS = {
         "output_payload_bytes",
     ),
 
+    "device_router_decision": (
+        "input_payload_bytes",
+        "output_payload_bytes",
+    ),
+
     "yolo_detection": (
         "input_payload_bytes",
         "input_tensor_bytes",
@@ -58,7 +63,6 @@ LOCAL_FIELDS = {
 
 MODEL_KEYS = {
     "qwen_classification": "Qwen",
-    "smolvlm_inference": "SmolVLM",
 }
 
 PAYLOAD_FIELDS = (
@@ -120,6 +124,21 @@ def model_key(stage):
         return model_name.replace(
             "yolo", "YOLO", 1
         )
+
+    # Identify the actual VLM used during inference.
+    if stage_name == "smolvlm_inference":
+
+        model = stage.get("model")
+
+        if (
+            isinstance(model, str)
+            and model.strip()
+            and model.strip() != "SmolVLM"
+        ):
+            return model.strip()
+
+        # Do not use the active model for unidentified records.
+        return "UNKNOWN_VLM"
 
     return MODEL_KEYS.get(stage_name)
 
@@ -371,11 +390,15 @@ def measure(result, profiles, label="pipeline"):
 
             "router_decision": len(tasks),
 
+            "device_router_decision": int(
+                result.get("routing_strategy") == "device_aware"
+            ),
+
             "yolo_detection": int(
                 any(
                     task.get(
-                        "requested_route",
-                        task.get("route"),
+                        "execution_route",
+                        task.get("requested_route", task.get("route")),
                     ) in {"DETECTIONS", "CROP"}
                     for task in tasks
                 )

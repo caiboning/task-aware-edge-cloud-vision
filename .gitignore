@@ -6,7 +6,7 @@
 *.safetensors
 
 # YOLO NCNN model files
-models/YOLO/yolo11n_ncnn_model/
+models/YOLO/*_ncnn_model/
 
 # Local model caches
 .cache/

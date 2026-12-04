@@ -46,7 +46,7 @@ def prepare_image(image):
 # VLM Inference
 # ==============================
 
-def ask_vlm(image, question, client=None):
+def ask_vlm(image, question, client=None, *, model_id=None):
     """
     Run local VLM inference.
 
@@ -54,6 +54,9 @@ def ask_vlm(image, question, client=None):
         answer: str
         latency: float (seconds)
     """
+
+    # Use the selected model or preserve the configured default.
+    selected_model = config.VLM_MODEL if model_id is None else model_id
 
     observed = {
         "request_bytes": None,
@@ -83,7 +86,7 @@ def ask_vlm(image, question, client=None):
     start = time.perf_counter()
 
     response = client.chat(
-        model=config.VLM_MODEL,
+        model=selected_model,
         messages=[
             {
                 "role": "user",
@@ -114,9 +117,14 @@ def ask_vlm(image, question, client=None):
         image_representation = "image_file" if image_bytes is not None else None
 
     text_bytes = payload_size_bytes(question)
+
+    # Read server-reported durations without making extra API calls.
+    load_duration_ns = getattr(response, "load_duration", None)
+    total_duration_ns = getattr(response, "total_duration", None)
+
     save_stage_profile({
         "stage": "smolvlm_inference",
-        "model": config.VLM_MODEL,
+        "model": selected_model,
         "image_input_representation": image_representation,
         "text_input_payload_bytes": text_bytes,
         "image_input_payload_bytes": image_bytes,
@@ -125,6 +133,18 @@ def ask_vlm(image, question, client=None):
         "input_tokens": getattr(response, "prompt_eval_count", None),
         "output_tokens": getattr(response, "eval_count", None),
         "latency_ms": round(latency * 1000, 3),
+
+        # Additional timing metadata already included in API latency.
+        "inference_backend": "ollama",
+        "loading_latency_ms": (
+            round(load_duration_ns / 1_000_000, 3)
+            if type(load_duration_ns) is int and load_duration_ns >= 0 else None
+        ),
+        "server_total_latency_ms": (
+            round(total_duration_ns / 1_000_000, 3)
+            if type(total_duration_ns) is int and total_duration_ns >= 0 else None
+        ),
+
         "local_api_request_bytes": observed["request_bytes"],
         "local_api_response_bytes": observed["response_bytes"],
         "peak_ram_bytes": None

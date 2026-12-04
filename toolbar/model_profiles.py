@@ -268,11 +268,67 @@ def collect_profiles(ollama_store):
         "Qwen": qwen_profile(
             config.ROOT / "models" / "Qwen" / "Qwen3-0.6B-Q4_0.gguf"
         ),
+    }
 
-        "SmolVLM": ollama_profile(
-            ollama_store,
-            config.VLM_MODEL
-        ),
+    # Add routing metadata to existing model profiles.
+    for name, profile in models.items():
+        is_qwen = name == "Qwen"
+        profile.update({
+            "model_type": "llm" if is_qwen else "detector",
+            "inference_backend": "llama.cpp" if is_qwen else "ncnn",
+            "supported_task_types": (
+                ["CLASSIFICATION"] if is_qwen
+                else ["EXISTENCE", "COUNT", "LIST"]
+            ),
+        })
+        if not is_qwen:
+            profile["localization_task_types"] = ["ATTRIBUTE", "TEXT"]
+
+    # Collect every configured VLM using the existing profiler.
+    for model in dict.fromkeys((*config.VLM_COMPARISON_MODELS, config.VLM_MODEL)):
+        profile = ollama_profile(ollama_store, model)
+        profile.update({
+            "model_name": model,
+            "model_type": "vlm",
+            "inference_backend": "ollama",
+            "supported_task_types": ["ATTRIBUTE", "TEXT"],
+        })
+        models[model] = profile
+
+    # Register the configured cloud model without assuming its size.
+    from dotenv import dotenv_values
+
+    env = dotenv_values(config.ROOT / "models" / "DEEPSEEK" / ".env")
+    cloud_model = os.environ.get("DEEPSEEK_MODEL", env.get("DEEPSEEK_MODEL") or "deepseek-flash")
+    models[cloud_model] = new_profile(cloud_model, "API")
+    models[cloud_model].update({
+        "model_type": "cloud",
+        "inference_backend": "http_api",
+        "supported_task_types": [
+            "EXISTENCE", "COUNT", "LIST", "ATTRIBUTE", "TEXT", "COMPLEX"
+        ],
+    })
+
+    # Expose existing measurements without changing their definitions.
+    for name, profile in models.items():
+        is_local = profile["model_type"] != "cloud"
+        profile.update({
+            "model_id": name,
+            "execution_location": "edge" if is_local else "cloud",
+            "static_payload_bytes": profile["total_model_size_bytes"],
+            "local_files_available": (
+                profile["total_model_size_bytes"] is not None
+                if is_local else None
+            ),
+            "is_alias": False,
+        })
+
+    # Preserve the legacy key used by existing payload accounting.
+    models["SmolVLM"] = {
+        **models[config.VLM_MODEL],
+        "model_name": "SmolVLM",
+        "is_alias": True,
+        "alias_of": config.VLM_MODEL,
     }
 
     return {"models": models}

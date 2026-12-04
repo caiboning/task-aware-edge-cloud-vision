@@ -9,3 +9,6 @@ ollama
 openai
 python-dotenv
 gguf
+psutil
+ncnn
+huggingface_hub

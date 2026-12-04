@@ -3,153 +3,25 @@
 import argparse
 import json
 import os
-import re
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from toolbar import config
 from toolbar.profiler import (
-    file_size_bytes,
     json_size_bytes,
     payload_size_bytes,
     update_model_profiles,
 )
 
-
-def new_profile(name, model_format=None):
-    return {
-        "model_name": name,
-        "model_format": model_format,
-        "weight_size_bytes": None,
-        "total_model_size_bytes": None,
-        "parameter_count": None,
-        "precision": None,
-        "flops": None,
-        "input_resolution": None,
-        "fixed_prompt_bytes": None,
-    }
-
-
-def available_size(path):
-    try:
-        return file_size_bytes(path)
-    except (OSError, ValueError):
-        return None
-
-
-def ncnn_profile(name, directory):
-    profile = new_profile(name, "NCNN")
-    weight = available_size(directory / "model.ncnn.bin")
-    structure = available_size(directory / "model.ncnn.param")
-    metadata_path = directory / "metadata.yaml"
-    metadata = available_size(metadata_path)
-    profile["weight_size_bytes"] = weight
-    if weight is not None and structure is not None:
-        if metadata is not None or not metadata_path.exists():
-            profile["total_model_size_bytes"] = weight + structure + (metadata or 0)
-    return profile
-
-
-def qwen_profile(path):
-    profile = new_profile("Qwen", "GGUF")
-    size = available_size(path)
-    profile["weight_size_bytes"] = size
-    profile["total_model_size_bytes"] = size
-    return profile
-
-
-def manifest_path(store, model):
-    name, separator, tag = model.rpartition(":")
-    if not separator or "/" in tag:
-        name, tag = model, "latest"
-
-    parts = name.split("/")
-    registry = "registry.ollama.ai"
-    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
-        registry = parts.pop(0)
-    if len(parts) == 1:
-        parts.insert(0, "library")
-
-    if any(part in ("", ".", "..") for part in [registry, *parts, tag]):
-        raise ValueError(f"Invalid Ollama model name: {model}")
-    return store.joinpath("manifests", registry, *parts, tag)
-
-
-def read_json_object(path):
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def ollama_profile(store, model):
-    profile = new_profile("SmolVLM")
-    manifest = manifest_path(store, model)
-    manifest_bytes = available_size(manifest)
-    data = read_json_object(manifest)
-    if manifest_bytes is None or data is None:
-        return profile
-
-    layers = data.get("layers")
-    settings = data.get("config")
-    if not isinstance(layers, list) or not isinstance(settings, dict):
-        return profile
-
-    blobs = {}
-    weights = set()
-    model_weights = set()
-    metadata = {}
-    for entry in [settings, *layers]:
-        if not isinstance(entry, dict):
-            return profile
-        digest = entry.get("digest")
-        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
-            return profile
-
-        blob = store / "blobs" / digest.replace(":", "-")
-        if digest not in blobs:
-            blobs[digest] = available_size(blob)
-        if entry is settings:
-            if blobs[digest] is not None:
-                metadata = read_json_object(blob) or {}
-            continue
-
-        media_type = entry.get("mediaType")
-        if media_type == "application/vnd.ollama.image.model":
-            model_weights.add(digest)
-        if media_type in {
-            "application/vnd.ollama.image.model",
-            "application/vnd.ollama.image.projector",
-            "application/vnd.ollama.image.adapter",
-        }:
-            weights.add(digest)
-
-    if model_weights and all(blobs[digest] is not None for digest in weights):
-        profile["weight_size_bytes"] = sum(blobs[digest] for digest in weights)
-    if model_weights and all(size is not None for size in blobs.values()):
-        profile["total_model_size_bytes"] = manifest_bytes + sum(blobs.values())
-
-    model_format = metadata.get("model_format")
-    precision = metadata.get("file_type")
-    if isinstance(model_format, str) and model_format:
-        profile["model_format"] = model_format.upper()
-    if isinstance(precision, str) and precision and weights == model_weights:
-        profile["precision"] = precision
-    return profile
-
-
-def collect_profiles(ollama_store):
-    yolo_dir = config.YOLO_MODEL.parent
-    models = {
-        "YOLO11n": ncnn_profile("YOLO11n", yolo_dir / "yolo11n_ncnn_model"),
-        "YOLO11s": ncnn_profile("YOLO11s", yolo_dir / "yolo11s_ncnn_model"),
-        "YOLOv8n": ncnn_profile("YOLOv8n", yolo_dir / "yolov8n_ncnn_model"),
-        "Qwen": qwen_profile(config.ROOT / "models" / "Qwen" / "Qwen3-0.6B-Q4_0.gguf"),
-        "SmolVLM": ollama_profile(ollama_store, config.VLM_MODEL),
-    }
-    return {"models": models}
+from toolbar.model_profiles import (
+    collect_profiles,
+    ncnn_profile,
+    qwen_profile,
+    ollama_profile,
+)
+from toolbar.payload_totals import measure_static_payload
 
 
 class ModelProfileTests(unittest.TestCase):
@@ -187,7 +59,9 @@ class ModelProfileTests(unittest.TestCase):
             gguf = root / "model.gguf"
             self.assertIsNone(qwen_profile(gguf)["weight_size_bytes"])
             gguf.write_bytes(b"12345")
-            self.assertEqual(qwen_profile(gguf)["total_model_size_bytes"], 5)
+            # The fixture is not a valid GGUF model.
+            with patch("gguf.GGUFReader", side_effect=ValueError("Invalid test GGUF")):
+                self.assertEqual(qwen_profile(gguf)["total_model_size_bytes"], 5)
 
     def test_ollama_counts_unique_blobs_for_selected_tag(self):
         with TemporaryDirectory() as temporary:
@@ -232,6 +106,73 @@ class ModelProfileTests(unittest.TestCase):
             profile = ollama_profile(store, model)
             self.assertIsNone(profile["weight_size_bytes"])
 
+    def test_model_registry_and_history(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "model_profiles.json"
+            history = {"pipeline_runs": [{"id": 1}], "stage_profiles": [{"id": 2}]}
+            output.write_text(json.dumps(history), encoding="utf-8")
+
+            with (
+                patch.object(config, "ROOT", root),
+                patch.object(config, "OUTPUT_DIR", root),
+                patch.object(config, "YOLO_MODEL", root / "yolo11n_ncnn_model"),
+                patch.dict(os.environ, {"DEEPSEEK_MODEL": "deepseek-flash"}),
+                patch("sys.argv", ["test_model_profiles.py", "--ollama-models", str(root)]),
+            ):
+                main()
+
+            saved = json.loads(output.read_text(encoding="utf-8"))
+            models = saved["models"]
+
+            for model in config.VLM_COMPARISON_MODELS:
+                self.assertEqual(models[model]["model_id"], model)
+                self.assertFalse(models[model]["is_alias"])
+                self.assertIsNone(models[model]["static_payload_bytes"])
+
+            self.assertTrue(models["SmolVLM"]["is_alias"])
+            self.assertEqual(models["SmolVLM"]["alias_of"], config.VLM_MODEL)
+            self.assertIsNone(models["deepseek-flash"]["static_payload_bytes"])
+
+            for key, records in history.items():
+                self.assertEqual(saved[key], records)
+
+    def test_static_payload_model_identity(self):
+        first, second, missing = config.VLM_COMPARISON_MODELS[1:4]
+
+        profiles = {
+            first: {"total_model_size_bytes": 100},
+            second: {"total_model_size_bytes": 200},
+            missing: {"total_model_size_bytes": None},
+            "SmolVLM": {"total_model_size_bytes": 999},
+        }
+
+        stages = [
+            {"stage": "smolvlm_inference", "model": model}
+            for model in (first, second, second)
+        ]
+
+        self.assertEqual(
+            measure_static_payload(stages, profiles),
+            (300, {first: 100, second: 200}),
+        )
+
+        self.assertEqual(
+            measure_static_payload(
+                [{"stage": "smolvlm_inference", "model": missing}],
+                profiles,
+            ),
+            (None, {missing: None}),
+        )
+
+        self.assertEqual(
+            measure_static_payload(
+                [{"stage": "smolvlm_inference"}],
+                profiles,
+            ),
+            (None, {"UNKNOWN_VLM": None}),
+        )
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -245,11 +186,15 @@ def main():
 
     profiles = collect_profiles(args.ollama_models)
     output = config.OUTPUT_DIR / "model_profiles.json"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(profiles, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+    update_model_profiles(lambda data: data.update(profiles))
     print(output)
+
     for name, profile in profiles["models"].items():
-        if profile["total_model_size_bytes"] is None:
+        if (
+            profile["execution_location"] == "edge"
+            and not profile["is_alias"]
+            and profile["total_model_size_bytes"] is None
+        ):
             print(f"{name}: model storage is missing, incomplete, or unreadable")
 
 

@@ -2,7 +2,11 @@
 
 import json
 import logging
+import os
+import platform
 import stat
+from datetime import datetime, timezone
+from uuid import uuid4
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -137,6 +141,17 @@ def profile_pipeline(function):
         with collect_stage_profiles() as stages:
             result = function(image_path, question, **options)
 
+        # Identify the completed request without changing inference timing.
+        run_id = uuid4().hex
+        device_id = os.environ.get("EDGE_DEVICE_ID") or platform.node() or None
+        recorded_at = datetime.now(timezone.utc).isoformat()
+        task_types = [
+            task.get("task_type")
+            for task in result["task_results"]
+        ]
+
+        result["run_id"] = run_id
+        result["device_id"] = device_id
         result["runtime_metrics"] = stages
 
         metrics = result["metrics"]
@@ -177,6 +192,11 @@ def profile_pipeline(function):
         }
 
         _append_profile("pipeline_runs", {
+            "run_id": run_id,
+            "device_id": device_id,
+            "recorded_at": recorded_at,
+            "task_type": result.get("task_type"),
+            "task_types": task_types,
             "image": result["image"],
             "question": result["question"],
             "route": result["route"],
