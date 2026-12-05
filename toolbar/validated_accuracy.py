@@ -4,7 +4,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from toolbar.accuracy import run_accuracy, summarize_ocr_metrics
+from toolbar.accuracy import run_accuracy, summarize_ocr_metrics, summarize_accuracy_scores
 
 
 def validation_details(pipeline_result, accuracy_result):
@@ -47,7 +47,7 @@ def validation_details(pipeline_result, accuracy_result):
         "accuracy_eligible": eligible if is_ocr else None,
         "validation_state": state,
         "included_in_validated_accuracy": (
-            eligible and accuracy_result.get("agreement") is not None
+            eligible and accuracy_result.get("accuracy_score") is not None
         ),
     }
 
@@ -61,6 +61,7 @@ def agreement_summary(rows):
         and row.get("similarity") is not None
     ]
     return {
+        **summarize_accuracy_scores(rows),
         "evaluated_images": len(evaluated),
         "correct_images": correct,
         "incorrect_images": len(evaluated) - correct,
@@ -78,7 +79,7 @@ def agreement_summary(rows):
 
 def summarize_validated_accuracy(results):
     ocr_rows = [row for row in results if row["is_ocr"]]
-    evaluated = [row for row in ocr_rows if row.get("agreement") is not None]
+    evaluated = [row for row in ocr_rows if row.get("accuracy_score") is not None]
     validated = [row for row in evaluated if row["included_in_validated_accuracy"]]
     applied = [row for row in ocr_rows if row["ocr_validation_applied"]]
     manual_review = [row for row in applied if row["manual_review_required"]]
@@ -90,7 +91,7 @@ def summarize_validated_accuracy(results):
         "eligible_images": sum(row["accuracy_eligible"] is True for row in ocr_rows),
         "manual_review_images": len(manual_review),
         "manual_review_evaluated_images": sum(
-            row.get("agreement") is not None for row in manual_review
+            row.get("accuracy_score") is not None for row in manual_review
         ),
         "excluded_evaluated_images": len(excluded),
         "exclusion_counts": dict(Counter(row["validation_state"] for row in excluded)),
@@ -119,6 +120,9 @@ def write_validated_report(output_dir, summary):
         "Validation is image-level, not word-level verification.",
         "Latency and payload measurements are not filtered by validation eligibility.",
         "",
+        "Primary accuracy: OCR Word F1; LIST Jaccard similarity; other tasks use legacy exact agreement.",
+        f"Overall accuracy (all tasks): {percent(summary['accuracy_percent'])}",
+        f"Overall accuracy evaluated images: {summary['accuracy_evaluated_images']}",
         f"Overall agreement (all tasks): {percent(summary['agreement_accuracy_percent'])}",
         f"Overall evaluated images (all tasks): {summary['evaluated_images']}",
         f"OCR images identified: {validated['total_ocr_images']}",
@@ -135,6 +139,8 @@ def write_validated_report(output_dir, summary):
             "",
             title,
             "-" * len(title),
+            f"Accuracy (Word F1): {percent(group['accuracy_percent'])}",
+            f"Accuracy evaluated images: {group['accuracy_evaluated_images']}",
             f"Evaluated images: {group['evaluated_images']}",
             f"Matched images: {group['correct_images']}",
             f"Mismatched images: {group['incorrect_images']}",

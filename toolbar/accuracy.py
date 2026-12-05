@@ -534,8 +534,8 @@ def summarize_ocr_metrics(results):
         ),
 
         "baseline_only_text_images": sum(
-            not metric["pipeline_has_text"]
-            and metric["baseline_has_text"]
+            metric["baseline_has_text"]
+            and not metric["pipeline_has_text"]
             for metric in metrics
         ),
     }
@@ -636,6 +636,21 @@ def evaluate_answer(pipeline_result, baseline_result):
     return int(pipeline_value == baseline_value), pipeline_value, baseline_value
 
 
+def summarize_accuracy_scores(results):
+    """Average per-image scores without rounding individual scores."""
+    scores = [
+        row["accuracy_score"] for row in results
+        if row.get("accuracy_score") is not None
+    ]
+    return {
+        "accuracy_evaluated_images": len(scores),
+        "accuracy_percent": (
+            round(sum(scores) / len(scores) * 100, 2)
+            if scores else None
+        ),
+    }
+
+
 def run_accuracy(output_dir):
     """Compare paired JSON results after both runs have completed."""
 
@@ -731,8 +746,18 @@ def run_accuracy(output_dir):
                     ocr_baseline_value
                 )
 
+        # Use OCR Word F1 and LIST Jaccard similarity as primary image scores;
+        # keep binary agreement for all other task types and historical reporting.
+        accuracy_score = (
+            ocr_metrics["word_f1"] if ocr_metrics is not None
+            else None if is_ocr
+            else accuracy if is_list
+            else agreement
+        )
         results.append({
             "image": image,
+            "accuracy_score": accuracy_score,
+            "accuracy_scoring_method": "word_f1" if is_ocr else "jaccard" if is_list else "exact_agreement",
             "task_type": pipeline_result.get("task_type"),
             "semantic_type": semantic_type,
             "pipeline_answer": pipeline_result.get("answer"),
@@ -782,6 +807,7 @@ def run_accuracy(output_dir):
 
     summary = {
         "total_images": len(results),
+        **summarize_accuracy_scores(results),
         "evaluated_images": len(evaluated),
         "not_evaluated_images": len(results) - len(evaluated),
         "correct_images": correct,

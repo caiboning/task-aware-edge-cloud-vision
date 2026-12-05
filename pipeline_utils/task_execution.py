@@ -12,6 +12,7 @@ from models.SmolVLM.vlm import ask_vlm
 from models.DEEPSEEK.deepseek import ask_deepseek
 from pipeline_utils.routing import route_models
 from pipeline_utils.ocr_execution import should_validate_ocr, execute_ocr_validation
+from models.OCR.text_quality import filter_ocr_answer
 
 logger = get_logger()
 
@@ -254,9 +255,18 @@ def execute_tasks(
                             break
 
         ocr_result = None
+        ocr_text_filter = {}
         if should_validate_ocr(decision, route, vlm_calls):
             ocr_result = execute_ocr_validation(image, answer_part)
             answer_part = ocr_result["answer"]
+        elif decision["semantic_type"] == "ocr" and route != "DETECTIONS":
+            original_answer = answer_part
+            answer_part = filter_ocr_answer(answer_part)
+            if answer_part != original_answer:
+                ocr_text_filter = {
+                    "ocr_original_answer": original_answer,
+                    "ocr_text_fragments_filtered": True
+                }
 
         # --------------------------
         # Validate Task Answer
@@ -298,6 +308,7 @@ def execute_tasks(
             "vlm_calls": vlm_calls,
             "vlm_presence_answer": presence_answer,
             "ocr_validation_applied": ocr_result is not None,
+            **ocr_text_filter,
             **({
                 key: value for key, value in ocr_result.items()
                 if key != "answer"

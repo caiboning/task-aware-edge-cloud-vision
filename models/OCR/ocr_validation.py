@@ -1,4 +1,5 @@
 from toolbar.accuracy import normalize_ocr, NO_READABLE_TEXT
+from models.OCR.text_quality import filter_ocr_answer
 
 
 # ==============================
@@ -13,6 +14,9 @@ def validate_ocr_answer(vlm_answer, region_assessment):
     rejected_region_count = region_assessment["rejected_region_count"]
     has_detected_regions = region_assessment["has_detected_regions"]
     has_valid_regions = region_assessment["has_valid_regions"]
+    original_vlm_answer = vlm_answer
+    vlm_answer = filter_ocr_answer(vlm_answer)
+    fragments_filtered = vlm_answer != original_vlm_answer
     normalized_answer = (
         normalize_ocr(vlm_answer, preserve_structure=True)
         if isinstance(vlm_answer, str) and vlm_answer.strip()
@@ -35,7 +39,9 @@ def validate_ocr_answer(vlm_answer, region_assessment):
     elif not vlm_has_text:
         status = "NO_READABLE_TEXT"
         answer = NO_READABLE_TEXT_ANSWER
-        if has_valid_regions:
+        if fragments_filtered:
+            reason = "ISOLATED_LETTER_FRAGMENTS"
+        elif has_valid_regions:
             reason = "VLM_FOUND_NO_READABLE_TEXT"
         elif has_detected_regions:
             reason = "ALL_REGIONS_REJECTED"
@@ -67,6 +73,7 @@ def validate_ocr_answer(vlm_answer, region_assessment):
             "rejected_region_count": rejected_region_count,
             "region_assessment_status": region_assessment["status"],
             "validation_level": "IMAGE_LEVEL",
-            "original_vlm_answer": vlm_answer
+            "original_vlm_answer": original_vlm_answer,
+            "text_fragments_filtered": fragments_filtered
         }
     }

@@ -17,7 +17,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 from toolbar import config
-from toolbar.accuracy import evaluate_answer, summarize_ocr_metrics
+from toolbar.accuracy import evaluate_answer, summarize_ocr_metrics, summarize_accuracy_scores
 
 
 # ==============================
@@ -1004,6 +1004,8 @@ def compare_images(
             ),
 
             "agreement": agreement,
+            "accuracy_score": accuracy_result.get("accuracy_score"),
+            "accuracy_scoring_method": accuracy_result.get("accuracy_scoring_method"),
 
             "similarity": accuracy_result.get(
                 "similarity"
@@ -1092,6 +1094,8 @@ def write_evaluation_report(
         f"Pipeline average total payload: {format_bytes(pipeline_summary['average_total_payload_bytes'])}",
         f"Baseline average total payload: {format_bytes(baseline_summary['average_total_payload_bytes'])}",
         f"Average payload reduction: {format_percent(payload_reduction)}",
+        f"Overall accuracy: {format_percent(paired_accuracy.get('accuracy_percent'))}",
+        "Primary accuracy: OCR Word F1; LIST Jaccard similarity; other tasks use legacy exact agreement.",
         f"Exact agreement: {format_percent(exact_agreement)} "
         f"({paired_accuracy['evaluated_images']} evaluated; "
         f"{paired_accuracy['matched_images']} MATCH, "
@@ -1229,6 +1233,7 @@ def write_evaluation_report(
             f"Baseline status: {(baseline_result or {}).get('status', 'N/A')}",
             f"Task-aware answer: {pipeline_result.get('answer', 'N/A')}",
             f"DeepSeek baseline answer: {(baseline_result or {}).get('answer', 'N/A')}",
+            f"Accuracy score: {format_ocr_ratio(comparison.get('accuracy_score'))}",
             comparison_text,
         ])
 
@@ -1520,6 +1525,7 @@ def finalize_payload(
         ),
 
         "paired_accuracy": {
+            **summarize_accuracy_scores(successful_pairs),
             "evaluated_images": len(
                 paired_accuracy
             ),
@@ -1617,4 +1623,3 @@ def finalize_payload(
     )
 
     print("Evaluation report:", report_path)
-    return summary

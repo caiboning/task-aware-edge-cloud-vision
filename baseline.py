@@ -10,6 +10,7 @@ from toolbar import config
 from toolbar.logger import get_logger
 from toolbar.profiler import collect_stage_profiles, cloud_body_sizes
 from toolbar.router import asks_for_ocr, parse_presence_answer
+from models.OCR.text_quality import filter_ocr_answer
 
 
 logger = get_logger()
@@ -305,6 +306,16 @@ def run_baseline(
                     call_latencies.append(latency)
                     call_request_bytes.append(request_size)
 
+            ocr_text_filter = {}
+            if targeted_task_kind == "ocr" or (not target and asks_for_ocr(question)):
+                original_answer = answer
+                answer = filter_ocr_answer(answer)
+                if answer != original_answer:
+                    ocr_text_filter = {
+                        "ocr_original_answer": original_answer,
+                        "ocr_text_fragments_filtered": True
+                    }
+
             actual_request, actual_response = cloud_body_sizes(
                 stages,
                 cloud_calls
@@ -322,6 +333,7 @@ def run_baseline(
                 "route": "CLOUD_ANSWER",
                 "used_image": "FULL_IMAGE",
                 "answer": answer,
+                **ocr_text_filter,
                 "api_latency_ms": round(
                     sum(call_latencies) * 1000,
                     2

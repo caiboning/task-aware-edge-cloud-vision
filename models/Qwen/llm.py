@@ -454,6 +454,20 @@ class LocalLLM:
                     else:
                         task[field] = value
 
+            target = task.get("target")
+            if (
+                task["task_type"] == "ocr"
+                and isinstance(target, str)
+                and target.casefold() in {
+                    "image", "picture", "scene", "photo",
+                    "text", "texts", "word", "words",
+                    "written text", "visible text", "readable text",
+                    "visible words", "all text", "all visible text",
+                    "all visible words"
+                }
+            ):
+                task["target"] = "image"
+
         return plan
 
     # ==============================
