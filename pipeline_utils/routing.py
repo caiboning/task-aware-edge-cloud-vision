@@ -1,5 +1,6 @@
 import json
 import time
+from pathlib import Path
 
 from toolbar import config
 from toolbar.logger import get_logger
@@ -24,14 +25,61 @@ def route_models(requested_route, route):
         return ["SmolVLM"]
     return []
 
-def create_routing_context(*, network_available=None, allow_unverified_cloud=False):
-    """Prepare a fixed performance snapshot outside timed inference."""
-    from toolbar.model_profiles import refresh_profiles
+VLM_CALIBRATION_CATEGORIES = {"TEXT": "text", "ATTRIBUTE": "attribute_vlm"}
+
+
+def load_calibration_profiles(profile_dir):
+    """Load published category snapshots or an explicitly supplied legacy history."""
     from toolbar.performance_summary import build_performance_profiles
 
+    root = Path(profile_dir)
+
+    def read(directory):
+        path = directory / "model_profiles.json"
+        return json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+
+    direct = read(root)
+    category_root = root / "categories" if (root / "categories").is_dir() else root
+    snapshots = {}
+    for task_type, category in VLM_CALIBRATION_CATEGORIES.items():
+        directory = root if direct.get("category") == category else category_root / category
+        data = direct if directory == root else read(directory)
+        if not data:
+            continue
+        if (data.get("category"), data.get("task_type"), data.get("route")) != (
+                category, task_type, "FULL_IMAGE"):
+            raise ValueError(f"Invalid {category} calibration: {directory}")
+        # Publication adds category tags. Never mix another route/category's evidence.
+        history = {
+            "pipeline_runs": [r for r in data.get("pipeline_runs", [])
+                              if r.get("category") == category
+                              and r.get("task_type") == task_type
+                              and r.get("route") == "FULL_IMAGE"],
+            "stage_profiles": [r for r in data.get("stage_profiles", [])
+                               if r.get("category") == category],
+        }
+        snapshots[category] = {
+            **build_performance_profiles(history),
+            "calibration_category": category,
+            "calibration": {"category": category, "profile_dir": str(directory.resolve()),
+                            "memory_scope": "category_max",
+                            "benchmark_questions": data.get("benchmark_questions", [])},
+        }
+        logger.info("Loaded %s calibration: %s", category, directory)
+    # A direct category must not leak into other task routes as a legacy profile.
+    legacy = build_performance_profiles(direct if not direct.get("category") else {})
+    return legacy, snapshots
+
+
+def create_routing_context(*, network_available=None, allow_unverified_cloud=False, profile_dir=None):
+    """Prepare a fixed performance snapshot outside timed inference."""
+    from toolbar.model_profiles import refresh_profiles
+
+    performance, categories = load_calibration_profiles(profile_dir or config.OUTPUT_DIR)
     return {
         "model_profiles": refresh_profiles(),
-        "performance_profiles": build_performance_profiles(),
+        "performance_profiles": performance,
+        "category_profiles": categories,
         "network_available": network_available,
         "allow_unverified_cloud": allow_unverified_cloud,
     }
@@ -52,17 +100,23 @@ def choose_device_route(decision, question, context):
     if not os.getenv("DEEPSEEK_API_KEY"):
         device["constraints"]["cloud_allowed"] = False
 
+    category = (VLM_CALIBRATION_CATEGORIES.get(decision["task_type"])
+                if decision["route"] == "FULL_IMAGE" else None)
+    performance = context.get("category_profiles", {}).get(category, context["performance_profiles"])
+
     inputs = {
         "decision": decision,
         "model_profiles": context["model_profiles"],
         "device_profile": device,
-        "performance_profiles": context["performance_profiles"],
+        "performance_profiles": performance,
         "question": question,
         "reference_model": DEEPSEEK_MODEL,
         "allow_unverified_cloud": context.get("allow_unverified_cloud", False),
     }
 
     selection = select_model(**inputs)
+    if "calibration" in performance:
+        selection["calibration"] = performance["calibration"]
 
     input_bytes = json_size_bytes(inputs)
     output_bytes = json_size_bytes(selection)

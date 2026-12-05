@@ -7,7 +7,7 @@ from toolbar import config
 
 
 # Edit these values before running the paired comparison.
-IMAGE_DIR = config.DATA_DIR / "images_test_all"
+IMAGE_DIR = config.DATA_DIR / "images_test"
 OUTPUT_DIR = config.OUTPUT_DIR / "images_test_result"
 PIPELINE_REPORT_NAME = "results"
 BASELINE_REPORT_NAME = "baseline"
@@ -40,8 +40,9 @@ def parse_args(argv=None):
     parser.add_argument("--mode", choices=["normal", "benchmark"], default="benchmark")
     parser.add_argument("--question")
     parser.add_argument("--image-dir", type=Path, default=IMAGE_DIR)
-    parser.add_argument("--profile-dir", type=Path, default=config.OUTPUT_DIR,
-                        help="Directory containing calibration model_profiles.json.")
+    parser.add_argument("--profile-dir", type=Path,
+                        help="Calibration root, categories directory, or a direct profile directory. "
+                             "Default: outputs/jetson_calibration for device-aware; outputs otherwise.")
     parser.add_argument("--vlm-model", choices=config.VLM_COMPARISON_MODELS)
     parser.add_argument("--yolo-model", choices=["YOLO11n", "YOLO11s", "YOLOv8n"])
     parser.add_argument("--compare-yolo", action="store_true",
@@ -144,7 +145,10 @@ def main(argv=None):
     from pipeline import run_batch as run_task_aware_pipeline
     from pipeline import create_routing_context
 
-    profile_dir = args.profile_dir.expanduser()
+    profile_dir = (args.profile_dir or (
+        config.ROOT / "outputs/jetson_calibration"
+        if args.strategy == "device-aware" else config.OUTPUT_DIR
+    )).expanduser()
 
     if not profile_dir.is_absolute():
         profile_dir = config.ROOT / profile_dir
@@ -154,23 +158,16 @@ def main(argv=None):
     routing_context = None
 
     if args.strategy == "device-aware":
-        config.OUTPUT_DIR = profile_dir
+        # Read calibration separately; runtime records belong to this run.
+        config.OUTPUT_DIR = config.PIPELINE_OUTPUT_DIR
 
         routing_context = create_routing_context(
+            profile_dir=profile_dir,
             network_available={"unknown": None, "available": True, "unavailable": False}[args.network],
             allow_unverified_cloud=args.allow_unverified_cloud
         )
 
         profiles = routing_context["model_profiles"]
-
-        # Keep evaluation records separate from calibration history.
-        config.OUTPUT_DIR = config.PIPELINE_OUTPUT_DIR
-
-        from toolbar.profiler import update_model_profiles
-
-        update_model_profiles(
-            lambda data: data.update({"models": profiles})
-        )
 
         print(f"Calibration profile directory: {profile_dir}")
 

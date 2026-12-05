@@ -385,7 +385,7 @@ def publish_category_history(profile, category, history_dir):
 
     Category history is a raw, category-indexed collection of successful runs.
     Recalibrating the same question replaces its contribution, not other questions.
-    The existing router still needs a category-aware lookup before using this file.
+    Device-aware routing reads this file after selecting the local VLM category.
     """
     manifest = read_json(history_dir / "calibration_manifest.json")
     require(manifest.get("status") == "COMPLETE", "Cannot publish incomplete calibration")

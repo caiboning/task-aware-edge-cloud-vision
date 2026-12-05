@@ -435,21 +435,24 @@ def query_memory(
     question,
     model_state,
 ):
+    # Published VLM categories share memory evidence across question wordings.
+    # The caller takes the maximum; device, backend, model and residency still match.
+    category_memory = (profiles.get("calibration_category") in {"text", "attribute_vlm"}
+                       and backend == "ollama")
     return [
         p for p in profiles["memory"]
         if (
             p["device_id"],
             p["model_id"],
             p["inference_backend"],
-            p["benchmark_question"],
             p["model_state"],
         ) == (
             device_id,
             model_id,
             backend,
-            question,
             model_state,
         )
+        and (category_memory or p["benchmark_question"] == question)
     ]
 
 

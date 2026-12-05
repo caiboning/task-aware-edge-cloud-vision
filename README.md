@@ -71,7 +71,7 @@ Run both the task-aware pipeline and the full-image DeepSeek baseline on the sam
 python main.py
 ```
 
-The program prompts for the question when it starts. By default, it processes images from `data/images_test_all`. Use `--question` and `--image-dir` to specify a question and image directory, or edit `OUTPUT_DIR` near the top of `main.py` to change the default output location. Both strategies use the same question and image directory during paired benchmark evaluation.
+The program prompts for the question when it starts. By default, it processes images from `data/images_test`. Use `--question` and `--image-dir` to specify a question and image directory, or edit `OUTPUT_DIR` near the top of `main.py` to change the default output location. Both strategies use the same question and image directory during paired benchmark evaluation.
 
 The system supports three routing strategies:
 
@@ -161,6 +161,45 @@ python main.py --strategy device-aware --mode normal
 ```
 
 Device-aware routing currently supports single-task requests. Local VLM resource filtering targets Jetson's shared-memory architecture. Network availability can be specified using `--network available` or `--network unavailable`.
+
+For local VLM tasks, `main.py --strategy device-aware` defaults to the calibration
+root `outputs/jetson_calibration`. After Qwen classification and task routing,
+it selects the published history for the actual route:
+
+| Task and route | Calibration file |
+| --- | --- |
+| `TEXT` + `FULL_IMAGE` | `categories/text/model_profiles.json` |
+| `ATTRIBUTE` + `FULL_IMAGE` | `categories/attribute_vlm/model_profiles.json` |
+
+The question does not need to match a calibration question exactly. Within the
+selected category, latency and cloud agreement come from the recorded runs;
+memory uses the maximum observed value across calibration questions for the same
+device, model, backend, and residency state. This reuses historical estimates;
+it does not measure the new question or guarantee identical resource usage.
+Current resource and network constraints still apply. Missing usable history
+can result in `NO_FEASIBLE_ROUTE`.
+
+```bash
+# Generate both VLM category histories (if they have not been calibrated yet).
+python jetson_validate.py --stage calibrate --category vlm
+
+# Read the appropriate category automatically; no --profile-dir is required.
+python main.py --strategy device-aware --mode normal \
+  --network unavailable --question "Read all visible text"
+python main.py --strategy device-aware --mode normal \
+  --network unavailable --question "What color is the cloth?"
+```
+
+`--profile-dir` can override the calibration root, point to its `categories`
+directory, or point directly to a published category directory. A direct legacy
+question directory remains supported and retains exact-question memory lookup.
+YOLO, crop, and cloud routes do not reuse these local VLM category histories.
+For example, a car-color question routed to `CROP` does not use `attribute_vlm`.
+The chosen category, source directory, and calibration questions are recorded in
+`device_selection.calibration`. Runtime records go to the current results
+directory; calibration files are read without being modified. Running `main.py`
+does not trigger calibration. The default strategy remains `fixed`; category
+selection applies when `--strategy device-aware` is specified.
 
 ### Jetson Calibration Script
 
@@ -276,8 +315,9 @@ calibration with the same question to start over.
 After completing calibration, use `--stage validate` with the same question to
 reuse those records.
 
-To run `main.py` directly, point `--profile-dir` at the question directory, not
-the parent directory. The script prints a ready-to-run command after calibration
+The examples below without `--category` use the legacy per-question layout.
+To use one of those histories directly, point `main.py --profile-dir` at that
+question directory. The script prints a ready-to-run command after calibration
 or validation succeeds. You can also get the directory without running any
 checks or inference:
 
@@ -291,7 +331,8 @@ python main.py --strategy device-aware --mode normal \
   --question "$QUESTION"
 ```
 
-`main.py` and `pipeline.py` do not automatically search these question directories.
+`main.py` automatically selects published category histories as described above;
+it does not search legacy question subdirectories.
 Three resource samples and a small image set are sufficient only for a workflow
 check, not a statistically sufficient evaluation. Cloud agreement is not accuracy
 against human ground truth. This script does not validate multi-task requests or
