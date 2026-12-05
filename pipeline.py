@@ -10,7 +10,7 @@ from toolbar.profiler import profile_pipeline
 from toolbar.crop import generate_crops
 from pipeline_utils import model_manager
 from pipeline_utils.model_manager import get_llm, get_detector
-from pipeline_utils.routing import create_routing_context, choose_device_route, route_models, plan_routes
+from pipeline_utils.routing import create_routing_context, plan_routes
 from pipeline_utils.reporting import (
     get_report_path, format_route, format_total_payload, write_text_report,
     yolo_result_lines, print_batch_header, log_batch_result, save_results,

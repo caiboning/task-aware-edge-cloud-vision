@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from statistics import mean
 
 from toolbar import config
+from toolbar.calibration_categories import LOCAL_CATEGORIES
 from toolbar.payload_totals import model_key
 
 
@@ -435,10 +436,10 @@ def query_memory(
     question,
     model_state,
 ):
-    # Published VLM categories share memory evidence across question wordings.
+    # Published local categories share memory evidence across question wordings.
     # The caller takes the maximum; device, backend, model and residency still match.
-    category_memory = (profiles.get("calibration_category") in {"text", "attribute_vlm"}
-                       and backend == "ollama")
+    specification = LOCAL_CATEGORIES.get(profiles.get("calibration_category"))
+    category_memory = specification is not None and backend == specification[2]
     return [
         p for p in profiles["memory"]
         if (

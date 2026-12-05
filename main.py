@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 from toolbar import config
+from toolbar.calibration_categories import YOLO_MODELS
 
 
 # Edit these values before running the paired comparison.
@@ -44,7 +45,7 @@ def parse_args(argv=None):
                         help="Calibration root, categories directory, or a direct profile directory. "
                              "Default: outputs/jetson_calibration for device-aware; outputs otherwise.")
     parser.add_argument("--vlm-model", choices=config.VLM_COMPARISON_MODELS)
-    parser.add_argument("--yolo-model", choices=["YOLO11n", "YOLO11s", "YOLOv8n"])
+    parser.add_argument("--yolo-model", choices=YOLO_MODELS)
     parser.add_argument("--compare-yolo", action="store_true",
                         help="Run additional YOLO models in fixed benchmark mode.")
     parser.add_argument("--network", choices=["unknown", "available", "unavailable"], default="unknown")
@@ -72,18 +73,12 @@ def configure_models(args):
         config.VLM_MODEL = args.vlm_model
 
     if args.yolo_model is not None:
-        names = {
-            "YOLO11n": "yolo11n_ncnn_model",
-            "YOLO11s": "yolo11s_ncnn_model",
-            "YOLOv8n": "yolov8n_ncnn_model",
-        }
-
         root = config.YOLO_MODEL.parent
 
-        config.YOLO_MODEL = root / names[args.yolo_model]
+        config.YOLO_MODEL = root / YOLO_MODELS[args.yolo_model]
 
         config.YOLO_COMPARISON_MODELS = tuple(
-            root / folder for name, folder in names.items()
+            root / folder for name, folder in YOLO_MODELS.items()
             if name != args.yolo_model
         )
 

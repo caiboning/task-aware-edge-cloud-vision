@@ -14,15 +14,11 @@ import psutil
 from PIL import Image
 
 from toolbar import config
+from toolbar.calibration_categories import YOLO_MODELS
 from toolbar.profiler import save_stage_profile
 
 
 SAMPLE_INTERVAL_SECONDS = 0.02
-YOLO_MODELS = {
-    "YOLO11n": "yolo11n_ncnn_model",
-    "YOLO11s": "yolo11s_ncnn_model",
-    "YOLOv8n": "yolov8n_ncnn_model"
-}
 
 
 def system_available_bytes():

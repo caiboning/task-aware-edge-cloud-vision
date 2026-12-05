@@ -162,7 +162,7 @@ python main.py --strategy device-aware --mode normal
 
 Device-aware routing currently supports single-task requests. Local VLM resource filtering targets Jetson's shared-memory architecture. Network availability can be specified using `--network available` or `--network unavailable`.
 
-For local VLM tasks, `main.py --strategy device-aware` defaults to the calibration
+For local VLM and YOLO tasks, `main.py --strategy device-aware` defaults to the calibration
 root `outputs/jetson_calibration`. After Qwen classification and task routing,
 it selects the published history for the actual route:
 
@@ -170,6 +170,9 @@ it selects the published history for the actual route:
 | --- | --- |
 | `TEXT` + `FULL_IMAGE` | `categories/text/model_profiles.json` |
 | `ATTRIBUTE` + `FULL_IMAGE` | `categories/attribute_vlm/model_profiles.json` |
+| `EXISTENCE` + `DETECTIONS` | `categories/existence/model_profiles.json` |
+| `COUNT` + `DETECTIONS` | `categories/counting/model_profiles.json` |
+| `LIST` + `DETECTIONS` | `categories/listing/model_profiles.json` |
 
 The question does not need to match a calibration question exactly. Within the
 selected category, latency and cloud agreement come from the recorded runs;
@@ -193,7 +196,8 @@ python main.py --strategy device-aware --mode normal \
 `--profile-dir` can override the calibration root, point to its `categories`
 directory, or point directly to a published category directory. A direct legacy
 question directory remains supported and retains exact-question memory lookup.
-YOLO, crop, and cloud routes do not reuse these local VLM category histories.
+YOLO uses its own three category histories. Crop and cloud routes do not reuse
+these local VLM/YOLO category histories.
 For example, a car-color question routed to `CROP` does not use `attribute_vlm`.
 The chosen category, source directory, and calibration questions are recorded in
 `device_selection.calibration`. Runtime records go to the current results
@@ -203,15 +207,70 @@ selection applies when `--strategy device-aware` is specified.
 
 ### Jetson Calibration Script
 
-`jetson_validate.py` implements local VLM calibration and routing checks based on
+`jetson_validate.py` implements local VLM and YOLO calibration and routing checks based on
 `Jetson_VLM_Validation.pdf`. Use `--question` to choose the question (default:
 `Read text`). Each question has its own calibration directory. Run the script
 from the repository root using a Jetson Python environment with the project
 dependencies installed.
 
-The question must use a single local `FULL_IMAGE` VLM route: OCR, or a color
-attribute task supported by the existing quality evaluator. Questions routed to
-YOLO, crops, cloud inference, or multiple tasks are not supported by this script.
+The strict calibration workflow supports single local `FULL_IMAGE` VLM tasks
+(OCR and supported color attributes) and `DETECTIONS` YOLO tasks (existence,
+counting, and listing). Without `--category`, the script defaults to the VLM
+workflow. The separate crop/cloud category benchmarks do not provide the same
+local resource calibration. Multi-task requests are not supported.
+
+Use the YOLO group to calibrate all three task categories with YOLO11n, YOLO11s,
+and YOLOv8n:
+
+```bash
+python jetson_validate.py --category yolo --stage check
+python jetson_validate.py --category yolo --stage calibrate
+python jetson_validate.py --category yolo --stage validate
+
+# Or calibrate and validate together:
+python jetson_validate.py --category yolo --stage all
+
+# Customize one category's question (it must still route to DETECTIONS):
+python jetson_validate.py --category counting --stage calibrate \
+  --question "How many cars are in the image?"
+python jetson_validate.py --category counting --stage validate \
+  --question "How many cars are in the image?"
+```
+
+The default questions are `Is there a person in the image?`,
+`How many people are in the image?`, and `What objects are in the image?`.
+For each category and model, calibration runs at least three resource subprocesses.
+Each subprocess measures construction plus first prediction (cold), then a
+subsequent prediction (warm), with sampled available-system-memory evidence.
+Each model then runs a fixed benchmark over the calibration images to record
+end-to-end latency and cloud agreement. YOLO model selection is disabled during
+these measurements, and no extra comparison models run inside a benchmark.
+YOLO calibration requires the local Qwen classifier and all three NCNN models;
+it does not require Ollama or VLM weights. The benchmark calls DeepSeek and needs
+the configured API key. Validation uses local device-aware routing with network
+unavailable and includes the same 1 ms negative control as the VLM workflow.
+Validation disables the normal latency limit in its subprocesses and applies
+1 ms only for the negative control; a later `main.py` run uses your configured
+routing constraints, including the current 4000 ms limit.
+
+Each category publishes its aggregate `model_profiles.json` only after successful
+calibration. Different questions remain separate below that category. Repeating
+the same question replaces its measurements and stage session; publishing
+replaces only that question's contribution to the aggregate. A failed attempt
+leaves the last successfully published category history available. Older YOLO
+benchmark-only files are not complete resource calibrations; keep them in a
+separate location and generate fresh category calibration before automatic routing.
+
+After calibration, `main.py` selects the category and model automatically:
+
+```bash
+python main.py --strategy device-aware --mode normal \
+  --network unavailable --question "Is there a car in the image?"
+python main.py --strategy device-aware --mode normal \
+  --network unavailable --question "How many cars are in the image?"
+python main.py --strategy device-aware --mode normal \
+  --network unavailable --question "What objects are in the image?"
+```
 
 The script uses the existing image directories (subdirectories are supported):
 
@@ -222,7 +281,7 @@ Calibration and validation images may overlap for the current workflow checks;
 validation processes all images in its directory, including calibration images.
 These overlapping sets are not a held-out evaluation as proposed in the PDF.
 The script checks image readability and records pixel hashes for traceability.
-Review the images yourself to confirm their text content and suitability.
+Review the images yourself to confirm their suitability for the selected task.
 `--stage calibrate` only requires the calibration directory. `--stage validate`
 only requires the validation directory and saved calibration records; the original
 calibration image files do not need to remain available. `check` and `all` check
@@ -300,7 +359,8 @@ inside a session; replacing the session removes those previous results too.
 Because the existing pipeline can exit normally after an image fails, the script
 also checks JSON result statuses, actual inference models, quality associations,
 and payload. The negative control requires every image to return
-`NO_FEASIBLE_ROUTE`, with log evidence that all four local candidates were
+`NO_FEASIBLE_ROUTE`, with log evidence that all local candidates (four VLMs or
+three YOLO models) were
 rejected for exceeding the latency budget. Any failed check produces a nonzero
 exit code.
 

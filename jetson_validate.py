@@ -1,4 +1,4 @@
-"""Calibrate local Jetson VLMs with category histories and question-level evidence.
+"""Calibrate local Jetson VLMs and YOLO models with category histories.
 
 Use the project's Jetson Python environment. The default action is a preflight
 check; inference and cloud evaluation require --stage calibrate or --stage all.
@@ -17,6 +17,8 @@ import subprocess
 import sys
 from urllib.request import Request, urlopen
 
+from toolbar.calibration_categories import LOCAL_CATEGORIES, YOLO_MODELS
+
 ROOT = Path(__file__).resolve().parent
 MODELS = tuple(f"qwen3-vl:{size}b-instruct" for size in (2, 4, 8, 32))
 QUESTION = "Read text"
@@ -30,7 +32,9 @@ CATEGORY_QUESTIONS = {
     "text": "Read text",
 }
 VLM_CATEGORIES = ("attribute_vlm", "text")
-VLM_TASK_TYPES = {"attribute_vlm": "ATTRIBUTE", "text": "TEXT"}
+YOLO_CATEGORIES = ("existence", "counting", "listing")
+YOLO_TASK_TYPES = {category: LOCAL_CATEGORIES[category][0] for category in YOLO_CATEGORIES}
+LOCAL_TASK_TYPES = {category: spec[0] for category, spec in LOCAL_CATEGORIES.items()}
 CATEGORY_ROUTES = {
     "existence": {"DETECTIONS"}, "counting": {"DETECTIONS"},
     "listing": {"DETECTIONS"}, "attribute_vlm": {"FULL_IMAGE"}, "text": {"FULL_IMAGE"},
@@ -45,16 +49,24 @@ WORKER = '''
 import json, sys
 from pathlib import Path
 from toolbar import config
+from toolbar.calibration_categories import YOLO_MODELS
 job = json.loads(sys.argv[1])
-config.VLM_COMPARISON_MODELS = tuple(job["models"])
-config.VLM_MODEL = job.get("model") or job["models"][1]
+is_yolo = job.get("family") == "yolo"
+if is_yolo:
+    yolo_root = config.YOLO_MODEL.parent
+    config.YOLO_MODEL = yolo_root / YOLO_MODELS[job.get("model") or job["models"][0]]
+    config.YOLO_COMPARISON_MODELS = tuple(yolo_root / YOLO_MODELS[m] for m in job["models"]
+                                         if yolo_root / YOLO_MODELS[m] != config.YOLO_MODEL)
+else:
+    config.VLM_COMPARISON_MODELS = tuple(job["models"])
+    config.VLM_MODEL = job.get("model") or job["models"][1]
 config.OUTPUT_DIR = Path(job["profile_dir"])
 config.ROUTING_LATENCY_BUDGET_MS = 1 if job["kind"] == "negative" else None
 config.ROUTING_MEMORY_HEADROOM_RATIO = 0.10
 config.ROUTING_MINIMUM_AGREEMENT = None
 config.ROUTING_CLOUD_ALLOWED = True
 if job["kind"] == "resource":
-    sys.argv = ["resources", "SmolVLM", "--image", job["image"],
+    sys.argv = ["resources", job["model"] if is_yolo else "SmolVLM", "--image", job["image"],
                 "--question", job["question"]]
     from test.test_model_resources import main
     main()
@@ -64,11 +76,12 @@ else:
     args = ["--profile-dir", job["profile_dir"], "--image-dir", job["image_dir"],
             "--question", job["question"]]
     if job["kind"] == "category":
-        args += ["--strategy", job["strategy"], "--mode", "benchmark",
-                 "--network", "available"]
+        args += ["--strategy", job["strategy"], "--mode", "benchmark"]
+        if job["strategy"] == "device-aware":
+            args += ["--network", "available"]
     elif job["kind"] == "fixed":
         args += ["--strategy", "fixed", "--mode", "benchmark",
-                 "--vlm-model", job["model"]]
+                 "--yolo-model" if is_yolo else "--vlm-model", job["model"]]
     else:
         args += ["--strategy", "device-aware", "--mode", "normal",
                  "--network", "unavailable"]
@@ -167,8 +180,11 @@ def preflight(args):
     from toolbar.model_profiles import collect_profiles
 
     load_dotenv(ROOT / "models/DEEPSEEK/.env")
-    config.VLM_COMPARISON_MODELS = MODELS
-    config.VLM_MODEL = MODELS[1]
+    is_yolo = args.expected_task in YOLO_TASK_TYPES.values()
+    models = tuple(YOLO_MODELS) if is_yolo else MODELS
+    if not is_yolo:
+        config.VLM_COMPARISON_MODELS = MODELS
+        config.VLM_MODEL = MODELS[1]
     config.ROUTING_LATENCY_BUDGET_MS = None
     config.ROUTING_MEMORY_HEADROOM_RATIO = 0.10
     config.ROUTING_MINIMUM_AGREEMENT = None
@@ -176,15 +192,21 @@ def preflight(args):
     device = collect_device_profile()
     require(device["device_type"] == "jetson" and device["shared_memory"] is True,
             "This validation requires a detected shared-memory Jetson.")
-    for backend, packages in device["backend_dependencies"].items():
-        require(all(packages.values()), f"Missing {backend} dependencies: {packages}")
+    backends = {"llama.cpp", "ncnn" if is_yolo else "ollama"}
+    if args.stage in {"all", "calibrate"}:
+        backends.add("http_api")
+    for backend in backends:
+        packages = device["backend_dependencies"].get(backend, {})
+        require(packages and all(packages.values()), f"Missing {backend} dependencies: {packages}")
     profiles = collect_profiles(args.ollama_models)["models"]
-    for name in ("Qwen", *MODELS):
+    for name in ("Qwen", *models):
         require(profiles[name]["local_files_available"] is True,
                 f"Missing local files for {name}; check --ollama-models and model downloads.")
-    tags = ollama_api(config.OLLAMA_HOST, "/api/tags")
-    installed = {m.get("name") or m.get("model") for m in tags.get("models", [])}
-    require(set(MODELS).issubset(installed), f"Ollama is missing: {set(MODELS) - installed}")
+    tags = None
+    if not is_yolo:
+        tags = ollama_api(config.OLLAMA_HOST, "/api/tags")
+        installed = {m.get("name") or m.get("model") for m in tags.get("models", [])}
+        require(set(models).issubset(installed), f"Ollama is missing: {set(models) - installed}")
     key_present = bool(os.environ.get("DEEPSEEK_API_KEY"))
     if args.stage in {"all", "calibrate"}:
         require(key_present, "Set DEEPSEEK_API_KEY in models/DEEPSEEK/.env for benchmark evaluation.")
@@ -210,14 +232,15 @@ def preflight(args):
         "git_status": command_output(["git", "status", "--short"]),
         "l4t": release.read_text() if release.exists() else None,
         "power_mode": command_output(["nvpmodel", "-q"]),
-        "ollama_version": ollama_api(config.OLLAMA_HOST, "/api/version"),
-        "ollama_tags": tags, "ollama_ps": ollama_api(config.OLLAMA_HOST, "/api/ps"),
-        "ollama_models": str(args.ollama_models), "models": {m: profiles[m] for m in MODELS},
+        "ollama_version": None if is_yolo else ollama_api(config.OLLAMA_HOST, "/api/version"),
+        "ollama_tags": tags, "ollama_ps": None if is_yolo else ollama_api(config.OLLAMA_HOST, "/api/ps"),
+        "ollama_models": str(args.ollama_models), "models": {m: profiles[m] for m in models},
         "reference_model": os.getenv("DEEPSEEK_MODEL", "deepseek-flash"),
         "cloud_key_configured": key_present,
-        "settings": {name: getattr(config, name) for name in (
+        "settings": {name: getattr(config, name) for name in ((
+            "YOLO_DEVICE", "YOLO_CONF", "IMAGE_QUALITY", "ROUTING_MEMORY_HEADROOM_RATIO") if is_yolo else (
             "VLM_TEMPERATURE", "VLM_NUM_PREDICT", "VLM_NUM_CTX", "VLM_REPEAT_PENALTY",
-            "IMAGE_QUALITY", "ROUTING_MEMORY_HEADROOM_RATIO", "OCR_PROMPT")},
+            "IMAGE_QUALITY", "ROUTING_MEMORY_HEADROOM_RATIO", "OCR_PROMPT"))},
     }
 
 
@@ -236,6 +259,12 @@ def result_file(directory):
 
 
 def check_results(records, expected_count, model=None, negative=False, task_type=None):
+    from toolbar.payload_totals import model_key
+
+    is_yolo = task_type in YOLO_TASK_TYPES.values()
+    route = "DETECTIONS" if is_yolo else "FULL_IMAGE"
+    candidates = YOLO_MODELS if is_yolo else MODELS
+    stage = "yolo_detection" if is_yolo else "smolvlm_inference"
     require(len(records) == expected_count and records, "Missing or extra image results.")
     observed_tasks = set()
     for record in records:
@@ -245,19 +274,19 @@ def check_results(records, expected_count, model=None, negative=False, task_type
                     f"Negative control did not fail with NO_FEASIBLE_ROUTE: {record.get('image')}")
             continue
         actual_task = record.get("task_type")
-        require(record.get("status") == "SUCCESS" and record.get("route") == "FULL_IMAGE"
-                and actual_task in {"TEXT", "ATTRIBUTE"}
+        require(record.get("status") == "SUCCESS" and record.get("route") == route
+                and actual_task in (set(YOLO_TASK_TYPES.values()) if is_yolo else {"TEXT", "ATTRIBUTE"})
                 and (task_type is None or actual_task == task_type),
-                f"Expected a successful local VLM FULL_IMAGE task: {record.get('image')}. "
-                "This script does not calibrate YOLO, crop, cloud, or multi-task routes.")
+                f"Expected a successful local {route} task: {record.get('image')}. "
+                "Crop, cloud, and multi-task routes need separate calibration.")
         observed_tasks.add(actual_task)
         stages = record.get("runtime_metrics", [])
         answering = [s for s in stages if s.get("stage") in
                      {"smolvlm_inference", "deepseek_cloud_inference", "yolo_detection"}]
-        expected_calls = sum(t.get("vlm_calls", 1) for t in record.get("task_results", [{}]))
+        expected_calls = 1 if is_yolo else sum(t.get("vlm_calls", 1) for t in record.get("task_results", [{}]))
         require(answering and len(answering) == expected_calls
-                and all(s["stage"] == "smolvlm_inference" for s in answering),
-                "Expected only the local VLM calls declared by the task; no cloud/YOLO inference.")
+                and all(s["stage"] == stage for s in answering),
+                f"Expected only the {stage} calls declared by the task.")
         selected = model
         if model is None:
             decisions = [s for s in stages if s.get("stage") == "device_router_decision"]
@@ -269,15 +298,28 @@ def check_results(records, expected_count, model=None, negative=False, task_type
             models = candidate.get("models", [])
             require(len(models) == 1, "Expected one selected model.")
             selected = models[0]["model_id"]
-        require(selected in MODELS and all(s.get("model") == selected for s in answering),
+        require(selected in candidates and all((model_key(s) if is_yolo else s.get("model")) == selected
+                                               for s in answering),
                 "Actual inference model does not match the selected model.")
         require(record.get("payload_metrics", {}).get("network_payload_bytes") == 0,
-                "Local VLM route must have zero network payload.")
+                "Local route must have zero network payload.")
     require(len(observed_tasks) <= 1, "The question produced inconsistent task classifications.")
     return next(iter(observed_tasks), None)
 
 
 def check_resource(data, model, device_id, repetition, question=QUESTION):
+    if model in YOLO_MODELS:
+        from toolbar.performance_summary import build_performance_profiles
+
+        profiles = build_performance_profiles(data)["memory"]
+        for state in ("cold", "warm"):
+            matches = [p for p in profiles if p["model_id"] == model
+                       and p["device_id"] == device_id and p["inference_backend"] == "ncnn"
+                       and p["benchmark_question"] == question and p["model_state"] == state]
+            require(len(matches) == 1 and matches[0]["benchmark_count"] == repetition
+                    and matches[0]["observed_additional_memory_bytes"]["count"] == repetition,
+                    f"Expected {repetition} valid {state} memory measurements for {model}")
+        return
     records = [s for s in data.get("stage_profiles", [])
                if s.get("stage") == "smolvlm_resources" and s.get("model") == model]
     require(len(records) == repetition, f"Expected {repetition} resource records for {model}")
@@ -289,15 +331,15 @@ def check_resource(data, model, device_id, repetition, question=QUESTION):
                 f"Invalid cold memory measurement for {model}")
 
 
-def check_negative_log(path, expected_count):
+def check_negative_log(path, expected_count, models=MODELS, route="FULL_IMAGE"):
     decisions = [json.loads(line.split("DEVICE ROUTING | ", 1)[1])
                  for line in path.read_text(encoding="utf-8").splitlines()
                  if "DEVICE ROUTING | " in line]
     require(len(decisions) == expected_count, "Missing negative-control routing evidence.")
     for decision in decisions:
         rejected = decision.get("rejected_candidates", [])
-        local = [c for c in rejected if c.get("route") == "FULL_IMAGE"]
-        require(len(local) == len(MODELS)
+        local = [c for c in rejected if c.get("route") == route]
+        require(len(local) == len(models)
                 and all("Latency budget exceeded" in c.get("rejection_reasons", []) for c in local),
                 "Negative control must reject all calibrated local candidates for latency.")
 
@@ -307,14 +349,18 @@ def checked_history(data, device_id, reference_model, models=MODELS, *, question
     from toolbar.performance_summary import build_performance_profiles
 
     profiles = build_performance_profiles(data)
+    is_yolo = task_type in YOLO_TASK_TYPES.values()
+    backend = "ncnn" if is_yolo else "ollama"
+    route_name = "DETECTIONS" if is_yolo else "FULL_IMAGE"
     for model in models:
         memory = [p for p in profiles["memory"] if p["model_id"] == model
                   and p["device_id"] == device_id and p["model_state"] == "cold"
+                  and p["inference_backend"] == backend
                   and p["benchmark_question"] == question
                   and p["observed_additional_memory_bytes"]["count"] >= 3]
         routes = [p for p in profiles["routes"] if p["device_id"] == device_id
-                  and p["task_type"] == task_type and p["route"] == "FULL_IMAGE"
-                  and p["models"] == [{"model_id": model, "inference_backend": "ollama"}]]
+                  and p["task_type"] == task_type and p["route"] == route_name
+                  and p["models"] == [{"model_id": model, "inference_backend": backend}]]
         require(len(memory) == 1 and len(routes) == 1, f"Missing calibration records for {model}")
         route = routes[0]
         require(route["end_to_end_latency_ms"]["count"] > 0, f"Missing E2E latency for {model}")
@@ -326,9 +372,8 @@ def checked_history(data, device_id, reference_model, models=MODELS, *, question
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("check", "calibrate", "validate", "all"), default="check")
-    parser.add_argument("--category", choices=(*CATEGORY_QUESTIONS, "ocr", "vlm", "all"))
+    parser.add_argument("--category", choices=(*CATEGORY_QUESTIONS, "ocr", "vlm", "yolo", "all"))
     parser.add_argument("--strategy", choices=("fixed", "device-aware"), default="fixed")
-    parser.add_argument("--expected-task", choices=("TEXT", "ATTRIBUTE"), help=argparse.SUPPRESS)
     parser.add_argument("--question", default=None, help="Question to calibrate or validate (default: Read text).")
     parser.add_argument("--print-profile-dir", action="store_true",
                         help="Print category directory (or legacy question directory) without inference.")
@@ -344,7 +389,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.category == "ocr":
         args.category = "text"
-    if args.category in {"all", "vlm"} and args.question is not None:
+    args.expected_task = LOCAL_TASK_TYPES.get(args.category)
+    if args.category in {"all", "vlm", "yolo"} and args.question is not None:
         parser.error("--question requires a single category")
     args.question = (args.question if args.question is not None else CATEGORY_QUESTIONS.get(args.category, QUESTION)).strip()
     if not args.question:
@@ -385,17 +431,19 @@ def publish_category_history(profile, category, history_dir):
 
     Category history is a raw, category-indexed collection of successful runs.
     Recalibrating the same question replaces its contribution, not other questions.
-    Device-aware routing reads this file after selecting the local VLM category.
+    Device-aware routing reads this file after selecting the local task category.
     """
     manifest = read_json(history_dir / "calibration_manifest.json")
     require(manifest.get("status") == "COMPLETE", "Cannot publish incomplete calibration")
-    require(manifest.get("task_type") == VLM_TASK_TYPES[category], "Wrong calibration task type")
+    task_type, route, _ = LOCAL_CATEGORIES[category]
+    models = tuple(YOLO_MODELS) if category in YOLO_CATEGORIES else MODELS
+    require(manifest.get("task_type") == task_type, "Wrong calibration task type")
     question = manifest["question"]
     require(history_dir == question_profile_dir(profile, question), "Question profile mismatch")
     env = manifest["environment"]
     compatibility = {"device_id": env["device"]["device_id"],
                      "reference_model": env["reference_model"], "settings": env["settings"],
-                     "models": list(MODELS)}
+                     "models": list(models)}
     history = read_json(history_dir / "model_profiles.json")
     require(all(isinstance(history.get(k), list) and history[k]
                 for k in ("stage_profiles", "pipeline_runs")), "Missing calibration measurements")
@@ -408,7 +456,7 @@ def publish_category_history(profile, category, history_dir):
     sources[question] = {"history": history, "manifest": manifest,
                          "source_dir": str(history_dir)}
     merged = {"schema_version": 1, "category": category,
-              "task_type": VLM_TASK_TYPES[category], "route": "FULL_IMAGE",
+              "task_type": task_type, "route": route,
               "compatibility": compatibility, "benchmark_questions": sorted(sources),
               "question_calibrations": sources, "models": {},
               "stage_profiles": [], "pipeline_runs": []}
@@ -444,36 +492,38 @@ def publish_category_history(profile, category, history_dir):
 
 def run_categories(args):
     # Category is an experiment label, not a replacement for the router's task type.
-    categories = list(CATEGORY_QUESTIONS) if args.category == "all" else (VLM_CATEGORIES if args.category == "vlm" else [args.category])
+    groups = {"all": tuple(CATEGORY_QUESTIONS), "vlm": VLM_CATEGORIES, "yolo": YOLO_CATEGORIES}
+    categories = groups.get(args.category, (args.category,))
     root = args.profile_dir / "categories"
     if args.print_profile_dir:
         for category in categories:
-            question = CATEGORY_QUESTIONS[category] if args.category in {"all", "vlm"} else args.question
             print(root / category)
         return 0
     os.environ["OLLAMA_MODELS"] = str(args.ollama_models)
     summaries = {}
     for category in categories:
-        question = CATEGORY_QUESTIONS[category] if args.category in {"all", "vlm"} else args.question
+        question = CATEGORY_QUESTIONS[category] if args.category in groups else args.question
         profile = root / category
         # Separate runs by stage and question; preserve history across benchmark runs.
         session = profile / "category_sessions" / question_profile_dir(Path("."), question).name / args.stage / args.strategy
         session.mkdir(parents=True, exist_ok=True)
         summary = {"category": category, "question": question, "stage": args.stage, "strategy": args.strategy}
         try:
-            # Both local VLM categories use the same strict calibration and validation.
-            if category in VLM_CATEGORIES:
+            # Local VLM and YOLO tasks use the same strict calibration and validation.
+            if category in LOCAL_CATEGORIES:
                 history_dir = question_profile_dir(profile, question)
-                code = main(["--stage", args.stage, "--question", question,
-                             "--profile-dir", str(profile), "--cal-dir", str(args.cal_dir),
-                             "--eval-dir", str(args.eval_dir), "--ollama-models", str(args.ollama_models),
-                             "--repetitions", str(args.repetitions), "--expected-task", VLM_TASK_TYPES[category]])
+                question_args = argparse.Namespace(**vars(args))
+                question_args.category = None
+                question_args.question = question
+                question_args.profile_dir = profile
+                question_args.expected_task = LOCAL_TASK_TYPES[category]
+                code = run_question(question_args)
                 detail_path = history_dir / "sessions" / args.stage / "summary.json"
                 summary["detail"] = str(detail_path)
                 summary["profile_dir"] = str(profile)
                 summary["question_profile_dir"] = str(history_dir)
                 summary["strategy"] = "device-aware" if args.stage in {"validate", "all"} else "fixed"
-                require(code == 0, "Local VLM calibration or validation failed")
+                require(code == 0, "Local calibration or validation failed")
                 if args.stage in {"calibrate", "all"}:
                     summary["category_history"] = str(publish_category_history(profile, category, history_dir))
                 summary["status"] = "PASS"
@@ -481,17 +531,16 @@ def run_categories(args):
                 summaries[category] = summary
                 print(json.dumps(summary, ensure_ascii=False), flush=True)
                 continue
-            # Fixed benchmarks build route history for all non-VLM categories.
-            # They do not constitute cold-memory calibration for YOLO.
+            # Crop/cloud categories still only build route benchmark history.
             datasets = check_datasets(args.cal_dir, args.eval_dir, args.stage)
             write_json(session / "datasets.json", datasets)
             if args.stage == "check":
                 write_json(session / "environment.json", preflight(args))
             else:
-                history_dir = question_profile_dir(profile, question) if category == "attribute_vlm" else profile
+                history_dir = profile
                 history_dir.mkdir(parents=True, exist_ok=True)
                 phases = []
-                if args.stage in {"calibrate", "all"} and category != "attribute_vlm":
+                if args.stage in {"calibrate", "all"}:
                     phases.append(("calibration", args.cal_dir, "fixed"))
                 if args.stage in {"validate", "all"}:
                     phases.append(("evaluation", args.eval_dir, args.strategy))
@@ -515,10 +564,11 @@ def run_categories(args):
     return int(any(s["status"] != "PASS" for s in summaries.values()))
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    if args.category:
-        return run_categories(args)
+def run_question(args):
+    """Run one question's calibration/validation without reparsing CLI arguments."""
+    is_yolo = args.expected_task in YOLO_TASK_TYPES.values()
+    models = tuple(YOLO_MODELS) if is_yolo else MODELS
+    route_name = "DETECTIONS" if is_yolo else "FULL_IMAGE"
     profile_dir = question_profile_dir(args.profile_dir, args.question)
     if args.print_profile_dir:
         print(profile_dir)
@@ -526,7 +576,7 @@ def main(argv=None):
     os.environ["OLLAMA_MODELS"] = str(args.ollama_models)
     session = prepare_session(profile_dir, args.stage, args.question)
     summary = {"status": "RUNNING", "stage": args.stage, "question": args.question,
-               "models": MODELS, "profile_dir": str(profile_dir), "session": str(session), "completed": []}
+               "models": models, "profile_dir": str(profile_dir), "session": str(session), "completed": []}
     print(f"Question: {args.question}")
     print(f"Calibration directory: {profile_dir}")
     print(f"Artifacts: {session}", flush=True)
@@ -540,7 +590,8 @@ def main(argv=None):
         if args.stage != "check":
             from toolbar import config
 
-        base = {"models": MODELS, "question": args.question, "profile_dir": str(profile_dir)}
+        base = {"models": models, "family": "yolo" if is_yolo else "vlm",
+                "question": args.question, "profile_dir": str(profile_dir)}
         task_type = args.expected_task
         if args.stage in {"calibrate", "all"}:
             # Reset only this question's history after preflight checks pass.
@@ -549,15 +600,17 @@ def main(argv=None):
                         "question": args.question, "status": "IN_PROGRESS"}
             write_json(profile_dir / "calibration_manifest.json", manifest)
             print(f"Started fresh calibration history: {profile_path}", flush=True)
-            for index, model in enumerate(MODELS):
-                label = model.split(":")[1]
+            for index, model in enumerate(models):
+                label = model if is_yolo else model.split(":")[1]
                 for repetition in range(1, args.repetitions + 1):
-                    unload_candidates(config.OLLAMA_HOST)
+                    if not is_yolo:
+                        unload_candidates(config.OLLAMA_HOST)
                     run_worker({**base, "kind": "resource", "model": model,
                                 "image": datasets["calibration"][0]["path"]},
                                session / f"{label}_resource_{repetition}.log")
                     check_resource(read_json(profile_path), model, device_id, repetition, args.question)
-                unload_candidates(config.OLLAMA_HOST)
+                if not is_yolo:
+                    unload_candidates(config.OLLAMA_HOST)
                 output = session / f"{label}_benchmark"
                 run_worker({**base, "kind": "fixed", "model": model,
                             "image_dir": str(args.cal_dir), "output_dir": str(output)},
@@ -573,7 +626,7 @@ def main(argv=None):
                             and evaluation.get("reference_status") == "SUCCESS"
                             and evaluation.get("reference_models") == [environment["reference_model"]],
                             "Benchmark association/quality evaluation failed; inspect benchmark logs.")
-                checked_history(history, device_id, environment["reference_model"], MODELS[:index + 1],
+                checked_history(history, device_id, environment["reference_model"], models[:index + 1],
                                 question=args.question, task_type=task_type)
                 summary["completed"].append(model)
             manifest.update(status="COMPLETE", task_type=task_type)
@@ -588,7 +641,7 @@ def main(argv=None):
             require(args.expected_task is None or task_type == args.expected_task, "Calibration task type does not match category.")
 
         if args.stage != "check":
-            profiles = checked_history(read_json(profile_path), device_id, environment["reference_model"],
+            profiles = checked_history(read_json(profile_path), device_id, environment["reference_model"], models,
                                        question=args.question, task_type=task_type)
             write_json(session / "performance_profiles.json", profiles)
 
@@ -600,11 +653,12 @@ def main(argv=None):
             require(manifest["environment"]["settings"] == environment["settings"],
                     "Model settings changed since calibration; rerun --stage calibrate.")
             local_routes = [r for r in profiles["routes"] if r["device_id"] == device_id
-                            and r["task_type"] == task_type and r["route"] == "FULL_IMAGE"]
+                            and r["task_type"] == task_type and r["route"] == route_name]
             require(all(r["end_to_end_latency_ms"]["p95"] > 1 for r in local_routes),
                     "1 ms negative control is not applicable: a measured candidate is <= 1 ms.")
             for kind in ("normal", "negative"):
-                unload_candidates(config.OLLAMA_HOST)
+                if not is_yolo:
+                    unload_candidates(config.OLLAMA_HOST)
                 output = session / kind
                 run_worker({**base, "kind": kind, "image_dir": str(args.eval_dir),
                             "output_dir": str(output)}, session / f"{kind}.log")
@@ -612,7 +666,7 @@ def main(argv=None):
                 results = read_json(path)
                 check_results(results, len(datasets["evaluation"]), negative=kind == "negative", task_type=task_type)
                 if kind == "negative":
-                    check_negative_log(path.parent / "pipeline.log", len(results))
+                    check_negative_log(path.parent / "pipeline.log", len(results), models=models, route=route_name)
                 summary[kind] = {"results": str(path), "images": len(results),
                                  "selected_models": [r.get("models") for r in results]}
                 summary["completed"].append(kind)
@@ -631,6 +685,11 @@ def main(argv=None):
         return 1
     finally:
         write_json(session / "summary.json", summary)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    return run_categories(args) if args.category else run_question(args)
 
 
 if __name__ == "__main__":

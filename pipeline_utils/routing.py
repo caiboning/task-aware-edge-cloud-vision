@@ -3,6 +3,7 @@ import time
 from pathlib import Path
 
 from toolbar import config
+from toolbar.calibration_categories import LOCAL_CATEGORIES
 from toolbar.logger import get_logger
 from toolbar.payload_totals import model_key
 from toolbar.router import route_task
@@ -25,7 +26,8 @@ def route_models(requested_route, route):
         return ["SmolVLM"]
     return []
 
-VLM_CALIBRATION_CATEGORIES = {"TEXT": "text", "ATTRIBUTE": "attribute_vlm"}
+CATEGORY_BY_ROUTE = {(task, route): category
+                     for category, (task, route, _) in LOCAL_CATEGORIES.items()}
 
 
 def load_calibration_profiles(profile_dir):
@@ -41,22 +43,27 @@ def load_calibration_profiles(profile_dir):
     direct = read(root)
     category_root = root / "categories" if (root / "categories").is_dir() else root
     snapshots = {}
-    for task_type, category in VLM_CALIBRATION_CATEGORIES.items():
+    for category, (task_type, route, backend) in LOCAL_CATEGORIES.items():
         directory = root if direct.get("category") == category else category_root / category
         data = direct if directory == root else read(directory)
         if not data:
             continue
+        if "category" not in data:
+            logger.warning("Unpublished %s history at %s; rerun jetson_validate.py "
+                           "--category %s --stage calibrate", category, directory, category)
+            continue
         if (data.get("category"), data.get("task_type"), data.get("route")) != (
-                category, task_type, "FULL_IMAGE"):
+                category, task_type, route):
             raise ValueError(f"Invalid {category} calibration: {directory}")
         # Publication adds category tags. Never mix another route/category's evidence.
         history = {
             "pipeline_runs": [r for r in data.get("pipeline_runs", [])
                               if r.get("category") == category
                               and r.get("task_type") == task_type
-                              and r.get("route") == "FULL_IMAGE"],
+                              and r.get("route") == route],
             "stage_profiles": [r for r in data.get("stage_profiles", [])
-                               if r.get("category") == category],
+                               if r.get("category") == category
+                               and r.get("inference_backend") == backend],
         }
         snapshots[category] = {
             **build_performance_profiles(history),
@@ -100,8 +107,7 @@ def choose_device_route(decision, question, context):
     if not os.getenv("DEEPSEEK_API_KEY"):
         device["constraints"]["cloud_allowed"] = False
 
-    category = (VLM_CALIBRATION_CATEGORIES.get(decision["task_type"])
-                if decision["route"] == "FULL_IMAGE" else None)
+    category = CATEGORY_BY_ROUTE.get((decision["task_type"], decision["route"]))
     performance = context.get("category_profiles", {}).get(category, context["performance_profiles"])
 
     inputs = {
