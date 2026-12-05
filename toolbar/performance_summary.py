@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from statistics import mean
 
 from toolbar import config
+from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, valid_accuracy_score
 from toolbar.calibration_categories import LOCAL_CATEGORIES
 from toolbar.payload_totals import model_key
 
@@ -174,6 +175,8 @@ def aggregate_routes(runs, *, crop_reference_model=None):
 
         # Keep agreement with different reference models separate.
         agreements = defaultdict(list)
+        accuracies = defaultdict(list)
+        recalculation_required = 0
 
         for run in successful:
             evaluation = run.get("evaluation") or {}
@@ -186,12 +189,23 @@ def aggregate_routes(runs, *, crop_reference_model=None):
 
             if (
                 references
-                and evaluation.get("metric") == "cloud_agreement"
+                and evaluation.get("metric") in {"cloud_agreement", "task_accuracy"}
                 and evaluation.get("quality_profile_eligible") is True
                 and score in (0, 1)
                 and score is not None
             ):
                 agreements[references].append(int(score))
+
+            method = evaluation.get("accuracy_scoring_method")
+            current_schema = evaluation.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
+            recalculation_required += int(not current_schema or evaluation.get("accuracy_recalculation_required") is True)
+            if (current_schema and references and evaluation.get("reference_status") == "SUCCESS"
+                    and evaluation.get("quality_profile_eligible") is True
+                    and evaluation.get("evaluation_valid") is True
+                    and evaluation.get("accuracy_recalculation_required") is not True
+                    and method in {"word_f1", "jaccard", "exact_agreement"}
+                    and valid_accuracy_score(evaluation.get("accuracy_score"))):
+                accuracies[(references, method)].append(evaluation["accuracy_score"])
 
         # Aggregate model-stage latency once per request.
         stage_latencies = defaultdict(list)
@@ -261,6 +275,13 @@ def aggregate_routes(runs, *, crop_reference_model=None):
                 }
                 for ref, scores in agreements.items()
             ],
+            "accuracy": [
+                {"reference_models": list(ref), "accuracy_scoring_method": method,
+                 "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
+                 "count": len(scores), "mean": mean(scores)}
+                for (ref, method), scores in accuracies.items()
+            ],
+            "accuracy_recalculation_required_count": recalculation_required,
 
             "payload": {
                 field: summarize(

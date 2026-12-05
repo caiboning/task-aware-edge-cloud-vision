@@ -351,6 +351,8 @@ class JetsonValidationTests(unittest.TestCase):
                     record['runtime_metrics'][1]['model'] = job['model']
                     history['pipeline_runs'].append({
                         'run_id': job['model'], 'evaluation': {
+                            'accuracy_schema_version': 2, 'accuracy_score': 1.0, 'evaluation_valid': True,
+                            'accuracy_scoring_method': 'word_f1',
                             'quality_profile_eligible': True, 'reference_status': 'SUCCESS',
                             'reference_models': ['reference']}})
                     validation.write_json(profile_path, history)

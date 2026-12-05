@@ -1,12 +1,31 @@
 """Evaluate normalized answer agreement with the DeepSeek baseline."""
 
 import json
+import math
 import re
 import unicodedata
 from collections import Counter
 from pathlib import Path
 
 from toolbar.router import COCO_CLASSES, CLASS_ALIASES, asks_for_ocr
+
+
+ACCURACY_SCHEMA_VERSION = 2
+
+
+def valid_accuracy_score(value):
+    return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1
+
+
+def accuracy_method_for_task(task_type, semantic_type="", question=""):
+    task_type = str(task_type or "").upper()
+    semantic_type = str(semantic_type or "").lower()
+    if (task_type in {"TEXT", "OCR"} or semantic_type == "ocr"
+            or (semantic_type == "attribute" and asks_for_ocr(question))):
+        return "word_f1"
+    if task_type in {"LIST", "LISTING"} or semantic_type in {"list", "listing"}:
+        return "jaccard"
+    return "exact_agreement"
 
 
 NUMBER_WORDS = {
@@ -672,6 +691,122 @@ def summarize_accuracy_scores(results):
     }
 
 
+def evaluate_accuracy_record(pipeline_result, baseline_result):
+    """Evaluate one pair using the same primary metrics as the accuracy report."""
+    accuracy, pipeline_value, baseline_value = evaluate_answer(
+        pipeline_result, baseline_result
+    )
+
+    # NEW: Distinguish LIST similarity from exact-match accuracy.
+    task_type = str(pipeline_result.get("task_type") or "").upper()
+    task_results = pipeline_result.get("task_results", [])
+    semantic_type = (
+        str(task_results[0].get("semantic_type") or "").lower()
+        if len(task_results) == 1 else ""
+    )
+    is_list = (
+        task_type in {"LIST", "LISTING"}
+        or semantic_type in {"list", "listing"}
+    )
+    is_ocr = (
+        semantic_type == "ocr"
+        or task_type == "TEXT"
+        or (
+            semantic_type == "attribute"
+            and asks_for_ocr(pipeline_result.get("question"))
+        )
+    )
+    compares_ocr_text = (
+        is_ocr
+        and accuracy is not None
+        and pipeline_value != NO_READABLE_TEXT
+        and baseline_value != NO_READABLE_TEXT
+    )
+    uses_similarity = is_list or compares_ocr_text
+    agreement = (
+        int(accuracy == 1.0)
+        if uses_similarity and accuracy is not None
+        else accuracy
+    )
+
+    # Calculate additional OCR metrics without changing exact agreement.
+    ocr_metrics = None
+
+    if (
+        is_ocr
+        and accuracy is not None
+        and isinstance(pipeline_value, str)
+        and isinstance(baseline_value, str)
+    ):
+        # Normalize original answers independently for OCR metrics.
+        # Do not reuse legacy values that may contain artificial spaces.
+        ocr_pipeline_value = normalize_ocr(
+            task_results[0].get("answer", ""),
+            preserve_structure=True
+        )
+
+        ocr_baseline_value = normalize_ocr(
+            baseline_result.get("answer", ""),
+            preserve_structure=True
+        )
+
+        ocr_metrics = calculate_ocr_metrics(
+            ocr_pipeline_value,
+            ocr_baseline_value
+        )
+
+        if ocr_metrics is not None:
+            ocr_metrics["pipeline_normalized"] = (
+                ocr_pipeline_value
+            )
+
+            ocr_metrics["baseline_normalized"] = (
+                ocr_baseline_value
+            )
+
+    # Use OCR Word F1 and LIST Jaccard similarity as primary image scores;
+    # keep binary agreement for all other task types and historical reporting.
+    accuracy_score = (
+        ocr_metrics["word_f1"] if ocr_metrics is not None
+        else None if is_ocr
+        else accuracy if is_list
+        else agreement
+    )
+    return {
+        "image": pipeline_result.get("image"),
+        "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
+        "evaluation_valid": valid_accuracy_score(accuracy_score),
+        "accuracy_score": accuracy_score,
+        "accuracy_scoring_method": "word_f1" if is_ocr else "jaccard" if is_list else "exact_agreement",
+        "task_type": pipeline_result.get("task_type"),
+        "semantic_type": semantic_type,
+        "pipeline_answer": pipeline_result.get("answer"),
+        "baseline_answer": (
+            baseline_result.get("answer")
+            if baseline_result else None
+        ),
+        "pipeline_normalized": (
+            sorted(pipeline_value)
+            if is_list and isinstance(pipeline_value, set)
+            else pipeline_value
+        ),
+        "baseline_normalized": (
+            sorted(baseline_value)
+            if is_list and isinstance(baseline_value, set)
+            else baseline_value
+        ),
+        "accuracy": None if uses_similarity else accuracy,
+        "agreement": agreement,
+        "similarity": accuracy if uses_similarity else None,
+        "similarity_metric": (
+            "jaccard" if is_list
+            else "normalized_edit" if is_ocr
+            else None
+        ),
+        "ocr_metrics": ocr_metrics,
+    }
+
+
 def run_accuracy(output_dir):
     """Compare paired JSON results after both runs have completed."""
 
@@ -696,116 +831,7 @@ def run_accuracy(output_dir):
         image = pipeline_result["image"]
         baseline_result = baseline_by_image.get(image)
 
-        accuracy, pipeline_value, baseline_value = evaluate_answer(
-            pipeline_result, baseline_result
-        )
-
-        # NEW: Distinguish LIST similarity from exact-match accuracy.
-        task_type = str(pipeline_result.get("task_type") or "").upper()
-        task_results = pipeline_result.get("task_results", [])
-        semantic_type = (
-            str(task_results[0].get("semantic_type") or "").lower()
-            if len(task_results) == 1 else ""
-        )
-        is_list = (
-            task_type in {"LIST", "LISTING"}
-            or semantic_type in {"list", "listing"}
-        )
-        is_ocr = (
-            semantic_type == "ocr"
-            or task_type == "TEXT"
-            or (
-                semantic_type == "attribute"
-                and asks_for_ocr(pipeline_result.get("question"))
-            )
-        )
-        compares_ocr_text = (
-            is_ocr
-            and accuracy is not None
-            and pipeline_value != NO_READABLE_TEXT
-            and baseline_value != NO_READABLE_TEXT
-        )
-        uses_similarity = is_list or compares_ocr_text
-        agreement = (
-            int(accuracy == 1.0)
-            if uses_similarity and accuracy is not None
-            else accuracy
-        )
-
-        # Calculate additional OCR metrics without changing exact agreement.
-        ocr_metrics = None
-
-        if (
-            is_ocr
-            and accuracy is not None
-            and isinstance(pipeline_value, str)
-            and isinstance(baseline_value, str)
-        ):
-            # Normalize original answers independently for OCR metrics.
-            # Do not reuse legacy values that may contain artificial spaces.
-            ocr_pipeline_value = normalize_ocr(
-                task_results[0].get("answer", ""),
-                preserve_structure=True
-            )
-
-            ocr_baseline_value = normalize_ocr(
-                baseline_result.get("answer", ""),
-                preserve_structure=True
-            )
-
-            ocr_metrics = calculate_ocr_metrics(
-                ocr_pipeline_value,
-                ocr_baseline_value
-            )
-
-            if ocr_metrics is not None:
-                ocr_metrics["pipeline_normalized"] = (
-                    ocr_pipeline_value
-                )
-
-                ocr_metrics["baseline_normalized"] = (
-                    ocr_baseline_value
-                )
-
-        # Use OCR Word F1 and LIST Jaccard similarity as primary image scores;
-        # keep binary agreement for all other task types and historical reporting.
-        accuracy_score = (
-            ocr_metrics["word_f1"] if ocr_metrics is not None
-            else None if is_ocr
-            else accuracy if is_list
-            else agreement
-        )
-        results.append({
-            "image": image,
-            "accuracy_score": accuracy_score,
-            "accuracy_scoring_method": "word_f1" if is_ocr else "jaccard" if is_list else "exact_agreement",
-            "task_type": pipeline_result.get("task_type"),
-            "semantic_type": semantic_type,
-            "pipeline_answer": pipeline_result.get("answer"),
-            "baseline_answer": (
-                baseline_result.get("answer")
-                if baseline_result else None
-            ),
-            "pipeline_normalized": (
-                sorted(pipeline_value)
-                if is_list and isinstance(pipeline_value, set)
-                else pipeline_value
-            ),
-            "baseline_normalized": (
-                sorted(baseline_value)
-                if is_list and isinstance(baseline_value, set)
-                else baseline_value
-            ),
-            "accuracy": None if uses_similarity else accuracy,
-            "agreement": agreement,
-            "similarity": accuracy if uses_similarity else None,
-            "similarity_metric": (
-                "jaccard" if is_list
-                else "normalized_edit" if is_ocr
-                else None
-            ),
-            "ocr_metrics": ocr_metrics,
-        })
+        results.append(evaluate_accuracy_record(pipeline_result, baseline_result))
 
     evaluated = [
         result for result in results

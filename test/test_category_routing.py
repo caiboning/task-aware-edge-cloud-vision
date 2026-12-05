@@ -44,7 +44,10 @@ def history(category, question, memory=100):
             "classification_reused": False, "status": "SUCCESS",
             "summary": {"total_latency_ms": 10},
             "stages": [{"stage": "smolvlm_inference", "model": MODEL, "latency_ms": 8}],
-            "evaluation": {"metric": "cloud_agreement", "quality_profile_eligible": True,
+            "evaluation": {"metric": "task_accuracy", "accuracy_schema_version": 2,
+                           "accuracy_score": 1.0, "evaluation_valid": True, "reference_status": "SUCCESS",
+                           "accuracy_scoring_method": "word_f1" if task == "TEXT" else "exact_agreement",
+                           "quality_profile_eligible": True,
                            "agreement": 1, "reference_models": [DEEPSEEK_MODEL]}}],
     }
 

@@ -1,6 +1,7 @@
 """Filter routing candidates using model, device and performance profiles."""
 
 import time
+from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, accuracy_method_for_task, valid_accuracy_score
 
 from toolbar.performance_summary import (
     query_routes,
@@ -145,7 +146,18 @@ def find_route_profile(
     return matches[0] if len(matches) == 1 else {}
 
 
+def estimate_accuracy(profile, reference_model, scoring_method):
+    """Read only compatible primary accuracy; never substitute legacy agreement."""
+    matches = [entry for entry in profile.get("accuracy", [])
+               if reference_model is not None and entry.get("reference_models") == [reference_model]
+               and entry.get("accuracy_scoring_method") == scoring_method
+               and entry.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
+               and valid_accuracy_score(entry.get("mean")) and entry.get("count", 0) > 0]
+    return (matches[0]["mean"], matches[0]["count"]) if len(matches) == 1 else (None, 0)
+
+
 def estimate_agreement(profile, reference_model):
+    """Legacy diagnostics only; not used to rank or filter candidates."""
     if reference_model is None:
         return None, 0
 
@@ -210,6 +222,7 @@ def evaluate_candidate(
     question,
     reference_model=None,
     model_states=None,
+    scoring_method=None,
 ):
     rejected = []
     unknown = []
@@ -378,27 +391,26 @@ def evaluate_candidate(
     ):
         rejected.append("Latency budget exceeded")
 
-    agreement, agreement_count = estimate_agreement(
-        historical,
-        reference_model,
-    )
+    method = scoring_method or accuracy_method_for_task(candidate["task_type"], question=question)
+    accuracy, accuracy_count = estimate_accuracy(historical, reference_model, method)
+    agreement, agreement_count = estimate_agreement(historical, reference_model)
 
     minimum_agreement = constraints.get(
         "minimum_agreement"
     )
 
-    if agreement is None:
+    if accuracy is None:
         if (
             minimum_agreement is not None
             or not uses_cloud
         ):
-            unknown.append("Historical agreement unavailable")
+            unknown.append("Historical accuracy unavailable; recalculate accuracy from paired results")
 
     elif (
         minimum_agreement is not None
-        and agreement < minimum_agreement
+        and accuracy < minimum_agreement
     ):
-        rejected.append("Minimum agreement not satisfied")
+        rejected.append("Minimum accuracy not satisfied")
 
     # ------------------------------
     # Payload Estimates
@@ -449,6 +461,10 @@ def evaluate_candidate(
         ),
 
         "estimated_agreement": agreement,
+        "estimated_accuracy": accuracy,
+        "accuracy_scoring_method": method,
+        "accuracy_sample_count": accuracy_count,
+        "accuracy_recalculation_required_count": historical.get("accuracy_recalculation_required_count", 0),
         "calibrated_execution_routes": historical.get("observed_execution_routes", []),
 
         "agreement_sample_count": agreement_count,
@@ -505,6 +521,7 @@ def filter_candidates(
             question,
             reference_model=reference_model,
             model_states=model_states,
+            scoring_method=accuracy_method_for_task(decision["task_type"], decision.get("semantic_type"), question),
         )
         for candidate in candidates
     ]

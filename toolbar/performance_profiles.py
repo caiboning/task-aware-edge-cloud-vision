@@ -4,13 +4,38 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from toolbar.accuracy import evaluate_answer
+from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, evaluate_accuracy_record
 from toolbar.profiler import update_model_profiles
 
 
 # ==============================
 # Performance Record Association
 # ==============================
+
+def performance_evaluation(run, baseline):
+    """Return primary task accuracy and legacy diagnostics for one paired run."""
+    score = evaluate_accuracy_record(run, baseline)
+    tasks = run.get("task_results", [])
+    automatic = (len(tasks) == 1
+                 and str(tasks[0].get("semantic_type") or tasks[0].get("task_type") or "").lower() == "complex"
+                 and tasks[0].get("route") == "CLOUD_ANSWER")
+    reference_models = sorted({s["model"] for s in (baseline or {}).get("runtime_metrics", [])
+                               if s.get("stage") == "deepseek_cloud_inference" and s.get("model")})
+    return {
+        "metric": "task_accuracy",
+        "accuracy_schema_version": score["accuracy_schema_version"],
+        "accuracy_score": score["accuracy_score"],
+        "accuracy_scoring_method": score["accuracy_scoring_method"],
+        "evaluation_valid": score["evaluation_valid"],
+        "agreement": score["agreement"],
+        "quality_profile_eligible": (score["evaluation_valid"] and not automatic
+                                     and bool(reference_models) and (baseline or {}).get("status") == "SUCCESS"),
+        "automatic_agreement": automatic,
+        "reference_models": reference_models,
+        "reference_status": (baseline or {}).get("status"),
+        "accuracy_recalculation_required": not reference_models or (baseline or {}).get("status") != "SUCCESS",
+    }
+
 
 def associate_performance_results(output_dir):
     output_dir = Path(output_dir)
@@ -51,6 +76,7 @@ def associate_performance_results(output_dir):
     }
 
     def update(data):
+        data["accuracy_schema_version"] = ACCURACY_SCHEMA_VERSION
         records = defaultdict(list)
 
         for record in data.get("pipeline_runs", []):
@@ -100,53 +126,7 @@ def associate_performance_results(output_dir):
 
             baseline = references[0]
 
-            # Reuse the existing evaluation logic.
-            score, _, _ = evaluate_answer(run, baseline)
-
-            agreement = (
-                None if score is None
-                else int(score == 1)
-            )
-
-            tasks = run.get("task_results", [])
-
-            # Exclude agreement assigned automatically by the evaluator
-            # from historical quality estimation.
-            automatic_agreement = (
-                len(tasks) == 1
-                and str(
-                    tasks[0].get("semantic_type")
-                    or tasks[0].get("task_type")
-                    or ""
-                ).lower() == "complex"
-                and tasks[0].get("route") == "CLOUD_ANSWER"
-            )
-
-            reference_models = sorted({
-                stage["model"]
-                for stage in baseline.get("runtime_metrics", [])
-                if (
-                    stage.get("stage") == "deepseek_cloud_inference"
-                    and stage.get("model")
-                )
-            })
-
-            record["evaluation"] = {
-                "metric": "cloud_agreement",
-
-                "agreement": agreement,
-
-                "quality_profile_eligible": (
-                    agreement is not None
-                    and not automatic_agreement
-                ),
-
-                "automatic_agreement": automatic_agreement,
-
-                "reference_models": reference_models,
-
-                "reference_status": baseline.get("status"),
-            }
+            record["evaluation"] = performance_evaluation(run, baseline)
 
             record["comparison_run"] = is_comparison
 

@@ -135,8 +135,8 @@ ROUTING_LATENCY_BUDGET_MS = 1960
 # Fraction of available system memory reserved as headroom.
 ROUTING_MEMORY_HEADROOM_RATIO = 0.10
 
-# Minimum historical task agreement, expressed from 0.0 to 1.0.
-# None disables the minimum agreement constraint.
+# Minimum historical task accuracy: OCR Word F1, LIST Jaccard, otherwise exact agreement.
+# The legacy option name is retained; None disables the accuracy threshold.
 ROUTING_MINIMUM_AGREEMENT = None
 
 # Allow cloud routing when local candidates are unsuitable.

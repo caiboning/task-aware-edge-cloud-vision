@@ -11,7 +11,7 @@ from toolbar.performance_summary import valid_number
 # ==============================
 
 def ranking_key(candidate):
-    agreement = candidate.get("estimated_agreement")
+    accuracy = candidate.get("estimated_accuracy")
     latency = candidate.get("estimated_latency_ms")
     payload = candidate.get("estimated_payload") or {}
 
@@ -27,7 +27,7 @@ def ranking_key(candidate):
         return value if valid_number(value) else float("inf")
 
     return (
-        -agreement if valid_number(agreement) and agreement <= 1 else float("inf"),
+        -accuracy if valid_number(accuracy) and accuracy <= 1 else float("inf"),
         latency if valid_number(latency) else float("inf"),
         cost("network_payload_bytes"),
         cost("runtime_payload_bytes"),
@@ -69,7 +69,7 @@ def select_from_candidates(
     if preferred:
         selected = min(preferred, key=ranking_key)
         status = "SELECTED"
-        reason = "Best eligible candidate for the preferred route"
+        reason = "Best eligible preferred-route candidate by task accuracy, latency, then payload"
 
     elif cloud:
         selected = min(cloud, key=ranking_key)

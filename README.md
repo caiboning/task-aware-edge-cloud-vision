@@ -5,7 +5,7 @@ This project explores task-aware semantic communication for Physical AI systems.
 
 The system supports multiple strategies, including local inference using lightweight vision-language models (VLMs), processing object detection results locally, sending cropped image regions, or forwarding full images to a backend VLM.
 
-Our goal is to reduce communication overhead and end-to-end latency while maintaining task accuracy. We evaluate different strategies based on cloud agreement, transmitted bytes, end-to-end latency, model payload, and edge memory requirements. Device-aware routing further considers available edge resources and historical model performance when selecting models.
+Our goal is to reduce communication overhead and end-to-end latency while maintaining task accuracy. We evaluate different strategies based on task-specific accuracy against cloud references, transmitted bytes, end-to-end latency, model payload, and edge memory requirements. Device-aware routing further considers available edge resources and historical model performance when selecting models.
 
 ## Installation
 Python 3.11 is recommended. Create and activate a virtual environment:
@@ -115,7 +115,7 @@ Run the paired task-aware and conditional baseline workflow through `python main
 
 The task-aware pipeline scans the specified image directory (including subdirectories) and applies the supplied question to each image. Qwen classifies the request as existence, counting, listing, attribute, OCR, or complex. Object detection/listing and supported object counting use YOLO; supported-target attribute and OCR tasks use YOLO to detect and crop the target, then send the crop to DeepSeek. If the target is missing, YOLO reports that; if a crop cannot be generated, the fixed pipeline sends the full image to DeepSeek as a fallback. OCR without a specific supported target uses Qwen3-VL with the full image. Other full-image visual tasks use a local VLM, while complex questions, future predictions, unsupported targets, and requests that do not fit another category go to DeepSeek. YOLO is skipped when none of the tasks needs detections or crops. In device-aware mode, model selection also considers available edge resources and historical performance.
 
-Raw machine-readable results (`results.json` and `baseline_results.json`) are saved when applicable in separate timestamped directories under `outputs/images_test_result/<strategy>/<mode>/`. In benchmark mode, after both strategies finish, a timestamped `evaluation_report_YYYYMMDD_HHMMSS.txt` is generated with per-image answers, agreement/similarity, and an overall summary; previous evaluation reports are kept. Overall exact agreement combines binary matches with listing/OCR results that reach 100% similarity; lower similarity scores count as mismatches. Per-image rows retain Jaccard similarity for listing and normalized character-edit similarity for OCR. These metrics compare against DeepSeek, not human ground truth. The task-aware and baseline reports are also saved as timestamped text files. Summary, accuracy, evaluation, and error JSON files are not generated.
+Raw machine-readable results (`results.json` and `baseline_results.json`) are saved when applicable in separate timestamped directories under `outputs/images_test_result/<strategy>/<mode>/`. In benchmark mode, after both strategies finish, a timestamped `evaluation_report_YYYYMMDD_HHMMSS.txt` is generated with per-image answers and an overall summary; previous evaluation reports are kept. Primary accuracy uses OCR Word F1, listing Jaccard similarity, and the existing exact agreement for other tasks. Legacy exact agreement and OCR character-edit similarity remain diagnostic metrics. These metrics compare against DeepSeek, not human ground truth. The task-aware and baseline reports are also saved as timestamped text files. Summary, accuracy, evaluation, and error JSON files are not generated.
 
 Latency reports separate image loading, Qwen model loading and inference, routing, YOLO model loading and inference, crop generation, local VLM preparation and calls, DeepSeek preparation and API calls, and other pipeline overhead. Summary component averages are per successful image; stages not used for an image count as 0. Model-load time is charged to the image that first triggers loading.
 
@@ -129,11 +129,82 @@ Qwen routes requests based on semantic intent rather than fixed English keywords
 
 ## Device-Aware Routing
 
+### Shared accuracy and existing calibration records
+
+`toolbar.accuracy.evaluate_accuracy_record()` is the shared scorer for the
+accuracy report and calibration. The flow is:
+
+```text
+results.json + baseline_results.json
+  -> evaluate_accuracy_record() (existing normalization and scoring)
+  -> model_profiles.json / pipeline_runs[].evaluation
+  -> performance_summary.py (mean by device, task, route, models, reference, metric)
+  -> device_router.py (eligibility and minimum accuracy)
+  -> model_selection.py (primary accuracy ranking)
+```
+
+Accuracy schema version `2` stores `accuracy_score`, `accuracy_scoring_method`,
+and `evaluation_valid`. A valid zero counts as a sample; missing or invalid
+scores do not. Continuous scores stay continuous: OCR scores `0.6, 0.8, 1.0`
+produce a mean of `0.8`. Different scoring methods and cloud references are
+aggregated separately. Candidate diagnostics expose `estimated_accuracy`,
+`accuracy_scoring_method`, and `accuracy_sample_count`. Legacy `cloud_agreement`
+and `estimated_agreement` remain diagnostics only. Automatically credited complex
+cloud answers are excluded from historical quality estimates.
+
+The existing OCR double-validation report remains unchanged: its validated subset
+is reported separately from overall task accuracy. Shared scoring applies to
+Jetson, Raspberry Pi, and PC histories; it does not add discrete GPU VRAM
+measurement or change device eligibility rules.
+
+Old binary agreement cannot substitute for Word F1 or Jaccard. Recompute saved
+calibration scores from existing paired answers without model inference or cloud
+requests:
+
+```bash
+# Preview changes and any unavailable references; does not modify files.
+python migrate_accuracy.py outputs/jetson_calibration
+
+# Back up affected files, then update question/category histories and snapshots.
+python migrate_accuracy.py outputs/jetson_calibration --apply
+
+# If paired answers live elsewhere, explicitly supply their search directory.
+python migrate_accuracy.py outputs/jetson_calibration --artifacts-dir /path/to/results
+```
+
+The same migration command accepts a PC/Raspberry Pi calibration root. Run it when
+calibration jobs are stopped. It preserves latency, memory, payload, model/device
+identities, original results, and manifest completion status. Missing, failed, or
+ambiguous references are reported rather than assigned fabricated scores;
+unresolved references set `accuracy_recalculation_required`. Exit code `1` means
+some records remain unresolved or invalid, even if other records were updated.
+An incomplete calibration remains incomplete and must be rerun before validation.
+Existing text reports and session summaries remain historical artifacts.
+
+Backups contain the exact original bytes under
+`<root>/.accuracy_backups/<timestamp>/`, together with `migration_report.json`.
+To restore a file, copy its relative path from that backup to the calibration
+root; restore all listed files to roll back the entire migration. Repeating the
+migration with unchanged source answers makes no further changes. Migration does
+not publish incomplete category histories or replace the question-directory
+layout conversion described below.
+
+Focused offline regression checks (no inference):
+
+```bash
+python -m unittest test.test_unified_accuracy test.test_accuracy \
+  test.test_ocr_scoring test.test_ocr_validation test.test_validated_accuracy \
+  test.test_jetson_validate test.test_category_routing \
+  test.test_yolo_calibration test.test_attribute_calibration -q
+```
+
+### Profiles and routing constraints
+
 Device-aware routing extends the existing task-aware pipeline by considering three types of profiles:
 
 - **Model Profile:** Model size, inference backend, supported tasks, and local availability.
 - **Device Profile:** Device hardware, available memory, and backend availability.
-- **Performance Profile:** Historical memory requirements, latency, cloud agreement, and payload.
+- **Performance Profile:** Historical memory requirements, latency, task-specific accuracy, and payload.
 
 The router automatically selects a suitable model based on task requirements, available device resources, and historical performance.
 
@@ -153,6 +224,13 @@ ROUTING_MEMORY_HEADROOM_RATIO = 0.10
 ROUTING_MINIMUM_AGREEMENT = None
 ROUTING_CLOUD_ALLOWED = True
 ```
+
+`ROUTING_MINIMUM_AGREEMENT` retains its name for compatibility, but now limits the
+primary task accuracy in `[0, 1]`: Word F1 for OCR, Jaccard for listing, and exact
+agreement for other tasks. `None` disables the minimum constraint. Eligible
+preferred-route candidates are ranked by higher primary accuracy, then lower
+latency, network payload, runtime payload, and finally model ID. Resource and
+network eligibility checks still apply before ranking.
 
 Run device-aware inference after calibration:
 
@@ -176,7 +254,7 @@ it selects the published history for the actual route:
 | `ATTRIBUTE` + planned `CROP` | `categories/attribute_yolo/model_profiles.json` |
 
 The question does not need to match a calibration question exactly. Within the
-selected category, latency and cloud agreement come from the recorded runs;
+selected category, latency and task-specific accuracy come from the recorded runs;
 memory uses the maximum observed value across calibration questions for the same
 device, model, backend, and residency state. This reuses historical estimates;
 it does not measure the new question or guarantee identical resource usage.
@@ -246,7 +324,7 @@ For each category and model, calibration runs at least three resource subprocess
 Each subprocess measures construction plus first prediction (cold), then a
 subsequent prediction (warm), with sampled available-system-memory evidence.
 Each model then runs a fixed benchmark over the calibration images to record
-end-to-end latency and cloud agreement. YOLO model selection is disabled during
+end-to-end latency and task-specific accuracy. YOLO model selection is disabled during
 these measurements, and no extra comparison models run inside a benchmark.
 YOLO calibration requires the local Qwen classifier and all three NCNN models;
 it does not require Ollama or VLM weights. The benchmark calls DeepSeek and needs
@@ -298,7 +376,7 @@ Attribute history groups the complete planned `CROP` procedure for each
 YOLO + DeepSeek pair. It preserves the actual outcome counts: `DETECTIONS` when
 the target is absent, `CROP` when cropping succeeds, and `CLOUD_ANSWER` when a
 fixed benchmark falls back to a full image. The router uses the recorded
-end-to-end latency and agreement for this procedure, plus that YOLO model's
+end-to-end latency and exact attribute accuracy for this procedure, plus that YOLO model's
 memory measurements. Runtime allows full-image fallback only when that same
 candidate's calibration includes a successful `CLOUD_ANSWER` outcome; otherwise
 an unavailable crop remains an error. Actual stage records are not relabeled as

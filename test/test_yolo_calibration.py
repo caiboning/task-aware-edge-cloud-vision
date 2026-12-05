@@ -123,7 +123,9 @@ class YoloCalibrationTests(unittest.TestCase):
                     history["pipeline_runs"].append({
                         **record, "device_id": "jetson", "task_types": [task], "classification_reused": False,
                         "stages": record["runtime_metrics"], "summary": {"total_latency_ms": 10},
-                        "evaluation": {"quality_profile_eligible": True, "reference_status": "SUCCESS",
+                        "evaluation": {"accuracy_schema_version": 2, "accuracy_score": 1.0, "evaluation_valid": True,
+                                       "accuracy_scoring_method": "jaccard" if task == "LIST" else "exact_agreement",
+                                       "quality_profile_eligible": True, "reference_status": "SUCCESS",
                                        "reference_models": [DEEPSEEK_MODEL], "metric": "cloud_agreement",
                                        "agreement": 1}})
                     validation.write_json(path, history)

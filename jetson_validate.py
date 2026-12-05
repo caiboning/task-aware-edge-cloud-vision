@@ -18,6 +18,7 @@ import sys
 from urllib.request import Request, urlopen
 
 from toolbar.calibration_categories import LOCAL_CATEGORIES, YOLO_MODELS
+from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, accuracy_method_for_task, valid_accuracy_score
 
 ROOT = Path(__file__).resolve().parent
 MODELS = tuple(f"qwen3-vl:{size}b-instruct" for size in (2, 4, 8, 32))
@@ -367,6 +368,7 @@ def check_negative_log(path, expected_count, models=MODELS, route="FULL_IMAGE"):
 def checked_history(data, device_id, reference_model, models=MODELS, *, question=QUESTION, task_type="TEXT", category=None):
     require(data.get("stage_profiles") and data.get("pipeline_runs"), "Missing calibration records")
     from toolbar.performance_summary import build_performance_profiles
+    from toolbar.device_router import estimate_accuracy
 
     profiles = build_performance_profiles(data, category=category, reference_model=reference_model)
     is_crop = category == "attribute_yolo"
@@ -390,8 +392,9 @@ def checked_history(data, device_id, reference_model, models=MODELS, *, question
                 + ("Attribute calibration needs images with a visible target and a successful crop." if is_crop else ""))
         route = routes[0]
         require(route["end_to_end_latency_ms"]["count"] > 0, f"Missing E2E latency for {model}")
-        require(any(a["reference_models"] == [reference_model] and a["count"] > 0
-                    for a in route["cloud_agreement"]), f"Missing reference agreement for {model}")
+        accuracy, samples = estimate_accuracy(route, reference_model, accuracy_method_for_task(task_type))
+        require(accuracy is not None and samples > 0,
+                f"Missing compatible task accuracy for {model}; run migrate_accuracy.py on the calibration directory.")
     return profiles
 
 
@@ -491,6 +494,7 @@ def publish_category_history(profile, category, history_dir):
     sources[question] = {"history": history, "manifest": manifest,
                          "source_dir": str(history_dir)}
     merged = {"schema_version": 1, "category": category,
+              "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
               "task_type": task_type, "route": route,
               "compatibility": compatibility, "benchmark_questions": sorted(sources),
               "question_calibrations": sources, "models": {},
@@ -613,6 +617,7 @@ def run_question(args):
     os.environ["OLLAMA_MODELS"] = str(args.ollama_models)
     session = prepare_session(profile_dir, args.stage, args.question)
     summary = {"status": "RUNNING", "stage": args.stage, "question": args.question,
+               "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
                "models": models, "profile_dir": str(profile_dir), "session": str(session), "completed": []}
     print(f"Question: {args.question}")
     print(f"Calibration directory: {profile_dir}")
@@ -635,6 +640,7 @@ def run_question(args):
             # Reset only this question's history after preflight checks pass.
             write_json(profile_path, {"models": {}, "stage_profiles": [], "pipeline_runs": []})
             manifest = {"datasets": datasets, "environment": environment,
+                        "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
                         "question": args.question, "category": args.calibration_category, "status": "IN_PROGRESS"}
             write_json(profile_dir / "calibration_manifest.json", manifest)
             print(f"Started fresh calibration history: {profile_path}", flush=True)
@@ -662,6 +668,9 @@ def run_question(args):
                     record = associated.get(result.get("run_id"), {})
                     evaluation = record.get("evaluation", {})
                     require(evaluation.get("quality_profile_eligible") is True
+                            and evaluation.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
+                            and evaluation.get("evaluation_valid") is True
+                            and valid_accuracy_score(evaluation.get("accuracy_score"))
                             and evaluation.get("reference_status") == "SUCCESS"
                             and evaluation.get("reference_models") == [environment["reference_model"]],
                             "Benchmark association/quality evaluation failed; inspect benchmark logs.")
