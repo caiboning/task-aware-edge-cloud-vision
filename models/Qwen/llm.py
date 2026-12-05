@@ -120,6 +120,11 @@ IMPORTANT DISTINCTIONS:
 
 CLASSIFICATION EXAMPLES:
 
+Question:"Is there a giraffe in this image?"
+Task type: existence
+Target: giraffe
+Attribute: null
+
 Question: "What does the sign say?"
 Task type: ocr
 Target: image

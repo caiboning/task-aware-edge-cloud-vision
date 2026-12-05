@@ -44,9 +44,10 @@ Otherwise, install [Ollama](https://ollama.com/download) separately. The support
 ollama pull qwen3-vl:2b-instruct
 ollama pull qwen3-vl:4b-instruct
 ollama pull qwen3-vl:8b-instruct
+ollama pull qwen3-vl:32b-instruct
 ```
 
-The default local VLM is Qwen3-VL 4B. The default object detection model is YOLO11n, with YOLO11s and YOLOv8n also available for comparison and device-aware selection.
+The local VLM for fixed routing is selected through `VLM_MODEL` in `toolbar/config.py` or `--vlm-model`. The default object detection model is YOLO11n, with YOLO11s and YOLOv8n also available for comparison and device-aware selection.
 
 Install the Python dependencies and other models listed in `requirements.txt` and `download_models.py`:
 
@@ -160,3 +161,138 @@ python main.py --strategy device-aware --mode normal
 ```
 
 Device-aware routing currently supports single-task requests. Local VLM resource filtering targets Jetson's shared-memory architecture. Network availability can be specified using `--network available` or `--network unavailable`.
+
+### Jetson Calibration Script
+
+`jetson_validate.py` implements local VLM calibration and routing checks based on
+`Jetson_VLM_Validation.pdf`. Use `--question` to choose the question (default:
+`Read text`). Each question has its own calibration directory. Run the script
+from the repository root using a Jetson Python environment with the project
+dependencies installed.
+
+The question must use a single local `FULL_IMAGE` VLM route: OCR, or a color
+attribute task supported by the existing quality evaluator. Questions routed to
+YOLO, crops, cloud inference, or multiple tasks are not supported by this script.
+
+The script uses the existing image directories (subdirectories are supported):
+
+- `data/images_test/`: Calibration images used to measure model performance.
+- `data/images_test_all/`: Images used to validate model selection and routing constraints.
+
+Calibration and validation images may overlap for the current workflow checks;
+validation processes all images in its directory, including calibration images.
+These overlapping sets are not a held-out evaluation as proposed in the PDF.
+The script checks image readability and records pixel hashes for traceability.
+Review the images yourself to confirm their text content and suitability.
+`--stage calibrate` only requires the calibration directory. `--stage validate`
+only requires the validation directory and saved calibration records; the original
+calibration image files do not need to remain available. `check` and `all` check
+both image directories.
+
+```bash
+conda activate /mnt/ssd/group2_ECE202A_project/env
+cd /mnt/ssd/group2_ECE202A_project/task-aware-edge-cloud-vision
+
+# Check the environment, models, and images without inference or model unloading.
+python jetson_validate.py --stage check --question "Read text"
+
+# Calibrate all four models, validate automatic selection, and test a 1 ms latency limit.
+python jetson_validate.py --stage all --question "Read text"
+
+# Alternatively, run calibration and validation separately:
+python jetson_validate.py --stage calibrate --question "Read text"
+python jetson_validate.py --stage validate --question "Read text"
+
+# A different question gets separate records; the Read text calibration is preserved.
+python jetson_validate.py --stage calibrate --question "What text is visible in the image?"
+```
+
+The defaults are the question `Read text`, Qwen3-VL 2B/4B/8B/32B, and the calibration
+parent directory `outputs/jetson_calibration/`. Candidate models and routing constraints
+are set only within the script processes; `toolbar/config.py` and the Qwen
+classification prompt are not modified. Each model undergoes three cold-start
+resource measurements followed by a fixed-strategy benchmark.
+Old records directly under the parent directory are left untouched and are not
+automatically migrated. Run calibration once with the new question directory
+layout before validating. All four models must have complete calibration records.
+The benchmark sends calibration images and the question to the configured
+DeepSeek service. Set a valid `DEEPSEEK_API_KEY` in `models/DEEPSEEK/.env`.
+Validation uses `device-aware / normal / network unavailable` without forcing a model.
+
+If `OLLAMA_MODELS` is unset, the script looks for `ollama_models/` in the parent
+directory of the repository. Use `--ollama-models` to specify the actual model
+store. The script connects to the existing Ollama service at `config.OLLAMA_HOST`;
+it does not start a service, download weights, or change the system clock or power
+mode. Do not run other inference jobs concurrently. If other models are resident,
+the script stops so you can resolve this before continuing.
+
+```bash
+# Specify image directories, the model store, or the calibration parent directory:
+python jetson_validate.py --stage all \
+  --question "Read text" \
+  --cal-dir data/images_test \
+  --eval-dir data/images_test_all \
+  --ollama-models /mnt/ssd/group2_ECE202A_project/ollama_models \
+  --profile-dir outputs/jetson_calibration
+```
+
+Each question directory is named using a readable prefix and a hash of the
+question. Leading and trailing whitespace is trimmed; changes to case,
+punctuation, or internal whitespace produce a different directory. For example:
+
+```text
+outputs/jetson_calibration/
+  read-text--2f482e90893b41ee/
+    model_profiles.json
+    calibration_manifest.json
+    sessions/
+      calibrate/
+      validate/
+```
+
+The manifest records the question, images, device, settings, task type, and
+completion status. Sessions use fixed stage names: `check`, `calibrate`,
+`validate`, or `all`. Rerunning a stage replaces that question's session for that
+stage, including its logs and results. Other questions and stages are preserved.
+Each session contains environment information, step logs, aggregated metrics,
+and `summary.json`. The existing pipeline may create timestamped result folders
+inside a session; replacing the session removes those previous results too.
+
+Because the existing pipeline can exit normally after an image fails, the script
+also checks JSON result statuses, actual inference models, quality associations,
+and payload. The negative control requires every image to return
+`NO_FEASIBLE_ROUTE`, with log evidence that all four local candidates were
+rejected for exceeding the latency budget. Any failed check produces a nonzero
+exit code.
+
+`--stage calibrate` and `--stage all` replace `model_profiles.json` and
+`calibration_manifest.json` in the selected question directory after environment
+and image checks pass. The new measurements start from an empty history, so old
+records and partial results from earlier attempts are not mixed into the run.
+Session replacement happens when the stage starts. A failed calibration may leave
+partial new records; validation rejects an incomplete calibration. Rerun
+calibration with the same question to start over.
+`--stage check` and `--stage validate` leave the current calibration records intact.
+After completing calibration, use `--stage validate` with the same question to
+reuse those records.
+
+To run `main.py` directly, point `--profile-dir` at the question directory, not
+the parent directory. The script prints a ready-to-run command after calibration
+or validation succeeds. You can also get the directory without running any
+checks or inference:
+
+```bash
+QUESTION="Read text"
+PROFILE_DIR="$(python jetson_validate.py --question "$QUESTION" --print-profile-dir)"
+python main.py --strategy device-aware --mode normal \
+  --profile-dir "$PROFILE_DIR" \
+  --image-dir data/images_test_all \
+  --network unavailable \
+  --question "$QUESTION"
+```
+
+`main.py` and `pipeline.py` do not automatically search these question directories.
+Three resource samples and a small image set are sufficient only for a workflow
+check, not a statistically sufficient evaluation. Cloud agreement is not accuracy
+against human ground truth. This script does not validate multi-task requests or
+crop routes.

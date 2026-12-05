@@ -60,13 +60,19 @@ YOLO_IMAGE_OUTPUT_DIR = YOLO_OUTPUT_DIR / "images"
 # ==============================
 
 VLM_COMPARISON_MODELS = (
-    "qwen3-vl:2b-instruct",
-    "qwen3-vl:4b-instruct",
-    "qwen3-vl:8b-instruct",
+    "qwen3-vl:2b-instruct",                # [0] Qwen3-VL 2B  (1.9 GB)
+    "qwen3-vl:4b-instruct",                # [1] Qwen3-VL 4B  (3.3 GB)
+    "qwen3-vl:8b-instruct",                # [2] Qwen3-VL 8B  (6.2 GB)
+    "qwen3-vl:32b-instruct",               # [3] Qwen3-VL 32B (20 GB)
+    "gemma4:31b"
 )
 
-# Select the active VLM for fixed routing.
-VLM_MODEL = "qwen3-vl:4b-instruct"
+# Select the active VLM:
+# [0] Qwen3-VL 2B
+# [1] Qwen3-VL 4B
+# [2] Qwen3-VL 8B
+# [3] Qwen3-VL 32B (20 GB)
+VLM_MODEL = VLM_COMPARISON_MODELS[3]
 
 OLLAMA_HOST = "http://localhost:11434"
 
