@@ -1,4 +1,4 @@
-"""Calibrate local Jetson VLMs and keep one calibration per question.
+"""Calibrate local Jetson VLMs with category histories and question-level evidence.
 
 Use the project's Jetson Python environment. The default action is a preflight
 check; inference and cloud evaluation require --stage calibrate or --stage all.
@@ -20,6 +20,23 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent
 MODELS = tuple(f"qwen3-vl:{size}b-instruct" for size in (2, 4, 8, 32))
 QUESTION = "Read text"
+CATEGORY_QUESTIONS = {
+    "existence": "Is there a person in the image?",
+    "counting": "How many people are in the image?",
+    "listing": "What objects are in the image?",
+    "attribute_vlm": "What color is the cloth?",
+    "attribute_yolo": "What color is the car?",
+    "cloud": "What might happen next in this scene?",
+    "text": "Read text",
+}
+VLM_CATEGORIES = ("attribute_vlm", "text")
+VLM_TASK_TYPES = {"attribute_vlm": "ATTRIBUTE", "text": "TEXT"}
+CATEGORY_ROUTES = {
+    "existence": {"DETECTIONS"}, "counting": {"DETECTIONS"},
+    "listing": {"DETECTIONS"}, "attribute_vlm": {"FULL_IMAGE"}, "text": {"FULL_IMAGE"},
+    "attribute_yolo": {"CROP", "DETECTIONS", "CLOUD_ANSWER"},
+    "cloud": {"CLOUD_ANSWER"},
+}
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 # Each measurement gets a new Python process. Changes to configuration are
@@ -46,7 +63,10 @@ else:
     main.OUTPUT_DIR = Path(job["output_dir"])
     args = ["--profile-dir", job["profile_dir"], "--image-dir", job["image_dir"],
             "--question", job["question"]]
-    if job["kind"] == "fixed":
+    if job["kind"] == "category":
+        args += ["--strategy", job["strategy"], "--mode", "benchmark",
+                 "--network", "available"]
+    elif job["kind"] == "fixed":
         args += ["--strategy", "fixed", "--mode", "benchmark",
                  "--vlm-model", job["model"]]
     else:
@@ -283,6 +303,7 @@ def check_negative_log(path, expected_count):
 
 
 def checked_history(data, device_id, reference_model, models=MODELS, *, question=QUESTION, task_type="TEXT"):
+    require(data.get("stage_profiles") and data.get("pipeline_runs"), "Missing calibration records")
     from toolbar.performance_summary import build_performance_profiles
 
     profiles = build_performance_profiles(data)
@@ -305,9 +326,12 @@ def checked_history(data, device_id, reference_model, models=MODELS, *, question
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=("check", "calibrate", "validate", "all"), default="check")
-    parser.add_argument("--question", default=QUESTION, help="Question to calibrate or validate (default: Read text).")
+    parser.add_argument("--category", choices=(*CATEGORY_QUESTIONS, "ocr", "vlm", "all"))
+    parser.add_argument("--strategy", choices=("fixed", "device-aware"), default="fixed")
+    parser.add_argument("--expected-task", choices=("TEXT", "ATTRIBUTE"), help=argparse.SUPPRESS)
+    parser.add_argument("--question", default=None, help="Question to calibrate or validate (default: Read text).")
     parser.add_argument("--print-profile-dir", action="store_true",
-                        help="Print this question's profile directory and exit without checks or inference.")
+                        help="Print category directory (or legacy question directory) without inference.")
     parser.add_argument("--cal-dir", type=Path, default=ROOT / "data/images_test",
                         help="Calibration images (default: data/images_test).")
     parser.add_argument("--eval-dir", type=Path, default=ROOT / "data/images_test_all",
@@ -318,7 +342,11 @@ def parse_args(argv=None):
                         default=Path(os.getenv("OLLAMA_MODELS") or ROOT.parent / "ollama_models"))
     parser.add_argument("--repetitions", type=int, default=3)
     args = parser.parse_args(argv)
-    args.question = args.question.strip()
+    if args.category == "ocr":
+        args.category = "text"
+    if args.category in {"all", "vlm"} and args.question is not None:
+        parser.error("--question requires a single category")
+    args.question = (args.question if args.question is not None else CATEGORY_QUESTIONS.get(args.category, QUESTION)).strip()
     if not args.question:
         parser.error("--question must not be empty")
     if args.repetitions < 3:
@@ -328,8 +356,169 @@ def parse_args(argv=None):
     return args
 
 
+def category_result_summary(records, category, expected_count):
+    require(len(records) == expected_count and records, "Missing or extra image results.")
+    routes = {}
+    successful = matched = 0
+    payloads = []
+    for record in records:
+        route = record.get("route", "UNKNOWN")
+        routes[route] = routes.get(route, 0) + 1
+        if record.get("status") != "SUCCESS":
+            continue
+        successful += 1
+        stages = {s.get("stage") for s in record.get("runtime_metrics", [])}
+        required = {"yolo_detection"} if category in {"existence", "counting", "listing", "attribute_yolo"} else ({"smolvlm_inference"} if category in VLM_CATEGORIES else {"deepseek_cloud_inference"})
+        if route in CATEGORY_ROUTES[category] and required <= stages:
+            matched += 1
+        payload = record.get("payload_metrics", {}).get("network_payload_bytes")
+        if isinstance(payload, (int, float)):
+            payloads.append(payload)
+    return {"images": len(records), "successful": successful, "route_matches": matched,
+            "success_rate": successful / len(records), "route_match_rate": matched / len(records),
+            "routes": routes, "mean_network_bytes": sum(payloads)/len(payloads) if payloads else None,
+            "payload_samples": len(payloads), "status": "PASS" if matched == len(records) else "FAILED"}
+
+
+def publish_category_history(profile, category, history_dir):
+    """Publish completed calibration only; keep exact-question runtime compatible.
+
+    Category history is a raw, category-indexed collection of successful runs.
+    Recalibrating the same question replaces its contribution, not other questions.
+    The existing router still needs a category-aware lookup before using this file.
+    """
+    manifest = read_json(history_dir / "calibration_manifest.json")
+    require(manifest.get("status") == "COMPLETE", "Cannot publish incomplete calibration")
+    require(manifest.get("task_type") == VLM_TASK_TYPES[category], "Wrong calibration task type")
+    question = manifest["question"]
+    require(history_dir == question_profile_dir(profile, question), "Question profile mismatch")
+    env = manifest["environment"]
+    compatibility = {"device_id": env["device"]["device_id"],
+                     "reference_model": env["reference_model"], "settings": env["settings"],
+                     "models": list(MODELS)}
+    history = read_json(history_dir / "model_profiles.json")
+    require(all(isinstance(history.get(k), list) and history[k]
+                for k in ("stage_profiles", "pipeline_runs")), "Missing calibration measurements")
+    target = profile / "model_profiles.json"
+    previous = read_json(target) if target.exists() else {}
+    require(not previous or (previous.get("category") == category
+            and previous.get("compatibility") == compatibility),
+            "Category profile has incompatible device/model settings; use a separate --profile-dir")
+    sources = dict(previous.get("question_calibrations", {}))
+    sources[question] = {"history": history, "manifest": manifest,
+                         "source_dir": str(history_dir)}
+    merged = {"schema_version": 1, "category": category,
+              "task_type": VLM_TASK_TYPES[category], "route": "FULL_IMAGE",
+              "compatibility": compatibility, "benchmark_questions": sorted(sources),
+              "question_calibrations": sources, "models": {},
+              "stage_profiles": [], "pipeline_runs": []}
+    seen = set()
+    for q, source in sorted(sources.items()):
+        raw = source["history"]
+        merged["models"].update(raw.get("models", {}))
+        for key in ("stage_profiles", "pipeline_runs"):
+            for record in raw[key]:
+                if key == "pipeline_runs" and record.get("run_id") is not None:
+                    run_id = record["run_id"]
+                    require(run_id not in seen, f"Duplicate pipeline run ID: {run_id}")
+                    seen.add(run_id)
+                merged[key].append({**record, "category": category, "calibration_question": q})
+    # Atomic replacement keeps the last good category profile on failure.
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=profile, delete=False) as f:
+        temporary = Path(f.name)
+        try:
+            json.dump(merged, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
+def run_categories(args):
+    # Category is an experiment label, not a replacement for the router's task type.
+    categories = list(CATEGORY_QUESTIONS) if args.category == "all" else (VLM_CATEGORIES if args.category == "vlm" else [args.category])
+    root = args.profile_dir / "categories"
+    if args.print_profile_dir:
+        for category in categories:
+            question = CATEGORY_QUESTIONS[category] if args.category in {"all", "vlm"} else args.question
+            print(root / category)
+        return 0
+    os.environ["OLLAMA_MODELS"] = str(args.ollama_models)
+    summaries = {}
+    for category in categories:
+        question = CATEGORY_QUESTIONS[category] if args.category in {"all", "vlm"} else args.question
+        profile = root / category
+        # Separate runs by stage and question; preserve history across benchmark runs.
+        session = profile / "category_sessions" / question_profile_dir(Path("."), question).name / args.stage / args.strategy
+        session.mkdir(parents=True, exist_ok=True)
+        summary = {"category": category, "question": question, "stage": args.stage, "strategy": args.strategy}
+        try:
+            # Both local VLM categories use the same strict calibration and validation.
+            if category in VLM_CATEGORIES:
+                history_dir = question_profile_dir(profile, question)
+                code = main(["--stage", args.stage, "--question", question,
+                             "--profile-dir", str(profile), "--cal-dir", str(args.cal_dir),
+                             "--eval-dir", str(args.eval_dir), "--ollama-models", str(args.ollama_models),
+                             "--repetitions", str(args.repetitions), "--expected-task", VLM_TASK_TYPES[category]])
+                detail_path = history_dir / "sessions" / args.stage / "summary.json"
+                summary["detail"] = str(detail_path)
+                summary["profile_dir"] = str(profile)
+                summary["question_profile_dir"] = str(history_dir)
+                summary["strategy"] = "device-aware" if args.stage in {"validate", "all"} else "fixed"
+                require(code == 0, "Local VLM calibration or validation failed")
+                if args.stage in {"calibrate", "all"}:
+                    summary["category_history"] = str(publish_category_history(profile, category, history_dir))
+                summary["status"] = "PASS"
+                write_json(session / "summary.json", summary)
+                summaries[category] = summary
+                print(json.dumps(summary, ensure_ascii=False), flush=True)
+                continue
+            # Fixed benchmarks build route history for all non-VLM categories.
+            # They do not constitute cold-memory calibration for YOLO.
+            datasets = check_datasets(args.cal_dir, args.eval_dir, args.stage)
+            write_json(session / "datasets.json", datasets)
+            if args.stage == "check":
+                write_json(session / "environment.json", preflight(args))
+            else:
+                history_dir = question_profile_dir(profile, question) if category == "attribute_vlm" else profile
+                history_dir.mkdir(parents=True, exist_ok=True)
+                phases = []
+                if args.stage in {"calibrate", "all"} and category != "attribute_vlm":
+                    phases.append(("calibration", args.cal_dir, "fixed"))
+                if args.stage in {"validate", "all"}:
+                    phases.append(("evaluation", args.eval_dir, args.strategy))
+                for phase, image_dir, strategy in phases:
+                    from tempfile import mkdtemp
+                    output = Path(mkdtemp(prefix=phase + "_", dir=session))
+                    run_worker({"models": MODELS, "question": question, "profile_dir": str(history_dir),
+                                "kind": "category", "strategy": strategy, "image_dir": str(image_dir),
+                                "output_dir": str(output)}, output / "worker.log")
+                    path = result_file(output)
+                    stats = category_result_summary(read_json(path), category, len(datasets[phase]))
+                    summary[phase] = {**stats, "results": str(path)}
+                    require(stats["status"] == "PASS", f"{phase} route or inference checks failed")
+            summary["status"] = "PASS"
+        except Exception as error:
+            summary.update(status="FAILED", error=str(error))
+        write_json(session / "summary.json", summary)
+        summaries[category] = summary
+        print(json.dumps(summary, ensure_ascii=False), flush=True)
+    write_json(root / f"summary_{args.stage}_{args.category}_{args.strategy}.json", summaries)
+    return int(any(s["status"] != "PASS" for s in summaries.values()))
+
+
 def main(argv=None):
     args = parse_args(argv)
+    if args.category:
+        return run_categories(args)
     profile_dir = question_profile_dir(args.profile_dir, args.question)
     if args.print_profile_dir:
         print(profile_dir)
@@ -348,10 +537,11 @@ def main(argv=None):
         write_json(session / "datasets.json", datasets)
         profile_path = profile_dir / "model_profiles.json"
         device_id = environment["device"]["device_id"]
-        from toolbar import config
+        if args.stage != "check":
+            from toolbar import config
 
         base = {"models": MODELS, "question": args.question, "profile_dir": str(profile_dir)}
-        task_type = None
+        task_type = args.expected_task
         if args.stage in {"calibrate", "all"}:
             # Reset only this question's history after preflight checks pass.
             write_json(profile_path, {"models": {}, "stage_profiles": [], "pipeline_runs": []})
@@ -395,6 +585,7 @@ def main(argv=None):
             manifest = read_json(profile_dir / "calibration_manifest.json")
             require(manifest.get("status") == "COMPLETE", "Calibration is incomplete; rerun --stage calibrate.")
             task_type = manifest["task_type"]
+            require(args.expected_task is None or task_type == args.expected_task, "Calibration task type does not match category.")
 
         if args.stage != "check":
             profiles = checked_history(read_json(profile_path), device_id, environment["reference_model"],
