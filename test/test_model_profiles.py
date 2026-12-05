@@ -138,7 +138,7 @@ class ModelProfileTests(unittest.TestCase):
                 self.assertEqual(saved[key], records)
 
     def test_static_payload_model_identity(self):
-        first, second, missing = config.VLM_COMPARISON_MODELS[1:4]
+        first, second, missing = config.VLM_COMPARISON_MODELS[:3]
 
         profiles = {
             first: {"total_model_size_bytes": 100},

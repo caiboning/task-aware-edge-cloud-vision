@@ -79,6 +79,8 @@ VLM_REPEAT_PENALTY = 1.15
 # OCR Configuration
 # ==============================
 
+OCR_VALIDATION_ENABLED = True
+
 OCR_PROMPT = (
     "Return only complete, meaningful text clearly readable in the requested "
     "region. Include complete words in any language and clearly identifiable "

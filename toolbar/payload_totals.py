@@ -1,4 +1,3 @@
-
 """
 Per-image composite payload measurement.
 
@@ -18,7 +17,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 from toolbar import config
-from toolbar.accuracy import evaluate_answer
+from toolbar.accuracy import evaluate_answer, summarize_ocr_metrics
 
 
 # ==============================
@@ -59,7 +58,30 @@ LOCAL_FIELDS = {
         "local_api_request_bytes",
         "local_api_response_bytes",
     ),
+
+    "ocr_text_detection": (
+        "image_input_payload_bytes",
+        "model_input_tensor_payload_bytes",
+        "detection_output_payload_bytes",
+        "region_output_payload_bytes",
+    ),
+
+    "ocr_region_assessment": (
+        "input_payload_bytes",
+        "output_payload_bytes",
+    ),
+
+    "ocr_dual_validation": (
+        "input_payload_bytes",
+        "output_payload_bytes",
+    ),
 }
+
+OCR_STAGES = (
+    "ocr_text_detection",
+    "ocr_region_assessment",
+    "ocr_dual_validation",
+)
 
 MODEL_KEYS = {
     "qwen_classification": "Qwen",
@@ -140,6 +162,12 @@ def model_key(stage):
         # Do not use the active model for unidentified records.
         return "UNKNOWN_VLM"
 
+    if stage_name == "ocr_text_detection":
+        model = stage.get("model")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+        return "UNKNOWN_OCR_DETECTOR"
+
     return MODEL_KEYS.get(stage_name)
 
 
@@ -148,6 +176,12 @@ def model_key(stage):
 # ==============================
 
 def deployed_model_size(key, stage, profiles):
+
+    if stage.get("stage") == "ocr_text_detection":
+        size = stage.get("model_static_payload_bytes")
+        if key == "UNKNOWN_OCR_DETECTOR" or not valid_bytes(size) or size == 0:
+            return None
+        return size
 
     if key == "Qwen":
 
@@ -414,6 +448,12 @@ def measure(result, profiles, label="pipeline"):
                 for task in tasks
             ),
         }
+
+        ocr_calls = sum(
+            task.get("ocr_validation_applied") is True
+            for task in tasks
+        )
+        expected.update({stage_name: ocr_calls for stage_name in OCR_STAGES})
 
         if not tasks:
             missing_fields.append("task_results")
@@ -707,6 +747,70 @@ def format_payload_breakdown(payload):
     )
 
 
+def ocr_payload_breakdown(result):
+    payload = result.get("payload_metrics") or {}
+    if not payload.get("measurement_complete"):
+        return None
+
+    keys = {
+        model_key(stage)
+        for stage in result.get("runtime_metrics", [])
+        if stage.get("stage") == "ocr_text_detection"
+    }
+    static_bytes = sum_known(
+        payload.get("static_models", {}).get(key)
+        for key in keys
+    )
+    runtime_bytes = sum_known(
+        stage["payload_bytes"]
+        for stage in payload.get("runtime_stages", [])
+        if stage["stage"] in OCR_STAGES
+    )
+    return {
+        "static_payload_bytes": static_bytes,
+        "runtime_payload_bytes": runtime_bytes,
+        "total_payload_bytes": sum_known([static_bytes, runtime_bytes]),
+    }
+
+
+def summarize_ocr_validation(results):
+    applied = [
+        result for result in results
+        if any(
+            task.get("ocr_validation_applied") is True
+            for task in result.get("task_results", [])
+        )
+    ]
+    payloads = [
+        payload for result in applied
+        if (payload := ocr_payload_breakdown(result)) is not None
+    ]
+    latencies = [
+        result.get("metrics", {}).get("ocr_total_latency_ms")
+        for result in applied
+    ]
+    return {
+        "applied_images": len(applied),
+        "payload_evaluated_images": len(payloads),
+        "average_static_payload_bytes": average_known(
+            row["static_payload_bytes"] for row in payloads
+        ),
+        "average_runtime_payload_bytes": average_known(
+            row["runtime_payload_bytes"] for row in payloads
+        ),
+        "average_total_payload_bytes": average_known(
+            row["total_payload_bytes"] for row in payloads
+        ),
+        "average_latency_ms": (
+            round(sum(latencies) / len(latencies), 3)
+            if latencies and all(
+                type(value) in (int, float) and value >= 0
+                for value in latencies
+            ) else None
+        ),
+    }
+
+
 def yolo_payload_summary(results, baseline_results):
     groups = yolo_run_groups(results)
     if not groups:
@@ -909,6 +1013,11 @@ def compare_images(
                 "similarity_metric"
             ),
 
+            # Preserve additional OCR metrics from the accuracy evaluation.
+            "ocr_metrics": accuracy_result.get(
+                "ocr_metrics"
+            ),
+
             "payload_difference_bytes": (
                 payload_difference
             ),
@@ -957,6 +1066,16 @@ def write_evaluation_report(
     def format_bytes(value):
         return f"{value} bytes" if value is not None else "N/A"
 
+    # Per-image OCR metrics are stored as ratios rather than percentages.
+    def format_ocr_ratio(value):
+        return f"{value * 100:.2f}%" if value is not None else "N/A"
+
+    def format_match(value):
+        if value is None:
+            return "N/A"
+
+        return "MATCH" if value else "MISMATCH"
+
     lines = [
         "Task-Aware vs DeepSeek Baseline",
         "=" * 34,
@@ -980,6 +1099,65 @@ def write_evaluation_report(
         "Agreement/similarity compares task-aware answers with DeepSeek, "
         "not with human ground truth.",
     ]
+
+    # Additional OCR summary uses structure-preserving normalization.
+    # Legacy exact agreement remains unchanged.
+    ocr_summary = paired_accuracy.get("ocr_metrics") or {}
+
+    if ocr_summary.get("evaluated_images", 0) > 0:
+
+        lines.extend([
+            "",
+            "OCR Evaluation Summary",
+            "-" * 22,
+            "OCR metrics use structure-preserving text normalization.",
+            "Existing exact agreement uses legacy normalization.",
+            "OCR scores are macro averages across evaluated images.",
+            f"OCR evaluated images: {ocr_summary['evaluated_images']}",
+            f"Structure-preserving exact match: {format_percent(ocr_summary.get('exact_match_percent'))}",
+            f"Average word precision: {format_percent(ocr_summary.get('average_word_precision_percent'))}",
+            f"Average word recall: {format_percent(ocr_summary.get('average_word_recall_percent'))}",
+            f"Average word F1: {format_percent(ocr_summary.get('average_word_f1_percent'))}",
+            f"Average character error rate: {format_percent(ocr_summary.get('average_character_error_rate_percent'))}",
+            f"Text presence agreement: {format_percent(ocr_summary.get('text_presence_agreement_percent'))}",
+            f"CER evaluated images: {ocr_summary.get('cer_evaluated_images', 0)}",
+            f"CER not evaluated images: {ocr_summary.get('cer_not_evaluated_images', 0)}",
+            "Both-no-text pairs receive word F1 = 100% and CER = 0%.",
+            "CER is undefined when only the pipeline returns text.",
+            "",
+            "Text-only Evaluation",
+            "-" * 20,
+            "Pairs where both answers contain no readable text are excluded.",
+            f"Text-only evaluated images: {ocr_summary.get('text_only_evaluated_images', 0)}",
+            f"Text-only word precision: {format_percent(ocr_summary.get('text_only_word_precision_percent'))}",
+            f"Text-only word recall: {format_percent(ocr_summary.get('text_only_word_recall_percent'))}",
+            f"Text-only word F1: {format_percent(ocr_summary.get('text_only_word_f1_percent'))}",
+            f"Text-only character error rate: {format_percent(ocr_summary.get('text_only_character_error_rate_percent'))}",
+            f"Text-only CER evaluated images: {ocr_summary.get('text_only_cer_evaluated_images', 0)}",
+            "",
+            "Text Presence Breakdown",
+            "-" * 23,
+            f"Both no readable text: {ocr_summary.get('both_no_text_images', 0)}",
+            f"Both have readable text: {ocr_summary.get('both_have_text_images', 0)}",
+            f"Pipeline only text: {ocr_summary.get('pipeline_only_text_images', 0)}",
+            f"Baseline only text: {ocr_summary.get('baseline_only_text_images', 0)}",
+        ])
+
+    ocr_validation = summary.get("ocr_validation")
+    if ocr_validation is not None:
+        lines.extend([
+            "",
+            "OCR Validation Resource Summary",
+            "Successful paired pipeline runs with OCR validation applied.",
+            f"OCR validated images: {ocr_validation['applied_images']}",
+            f"OCR payload-evaluated images: {ocr_validation['payload_evaluated_images']}",
+            f"Average OCR static payload: {format_bytes(ocr_validation['average_static_payload_bytes'])}",
+            f"Average OCR runtime payload: {format_bytes(ocr_validation['average_runtime_payload_bytes'])}",
+            f"Average OCR total payload: {format_bytes(ocr_validation['average_total_payload_bytes'])}",
+            f"Average OCR validation latency: {ocr_validation['average_latency_ms'] if ocr_validation['average_latency_ms'] is not None else 'N/A'} ms",
+            "OCR resource payload is included in the pipeline total, not added again.",
+        ])
+
     yolo_payloads = summary.get("yolo_payloads", {})
     if yolo_payloads:
         lines.extend([
@@ -1052,9 +1230,46 @@ def write_evaluation_report(
             f"Task-aware answer: {pipeline_result.get('answer', 'N/A')}",
             f"DeepSeek baseline answer: {(baseline_result or {}).get('answer', 'N/A')}",
             comparison_text,
+        ])
+
+        # Report additional OCR metrics only when they are available.
+        ocr_metrics = comparison.get("ocr_metrics")
+
+        if ocr_metrics is not None:
+
+            lines.extend([
+                f"OCR structure-preserving exact match: {format_match(ocr_metrics.get('exact_match'))}",
+                f"OCR word precision: {format_ocr_ratio(ocr_metrics.get('word_precision'))}",
+                f"OCR word recall: {format_ocr_ratio(ocr_metrics.get('word_recall'))}",
+                f"OCR word F1: {format_ocr_ratio(ocr_metrics.get('word_f1'))}",
+                f"OCR character error rate: {format_ocr_ratio(ocr_metrics.get('character_error_rate'))}",
+                f"OCR text presence agreement: {format_match(ocr_metrics.get('text_presence_match'))}",
+                f"OCR pipeline normalized text: {ocr_metrics.get('pipeline_normalized', 'N/A')}",
+                f"OCR baseline normalized text: {ocr_metrics.get('baseline_normalized', 'N/A')}",
+                f"OCR matched words: {ocr_metrics.get('matched_word_count', 'N/A')}",
+                f"OCR pipeline word count: {ocr_metrics.get('pipeline_word_count', 'N/A')}",
+                f"OCR baseline word count: {ocr_metrics.get('baseline_word_count', 'N/A')}",
+                f"OCR character edit distance: {ocr_metrics.get('character_edit_distance', 'N/A')}",
+                f"OCR pipeline character count: {ocr_metrics.get('pipeline_character_count', 'N/A')}",
+                f"OCR baseline character count: {ocr_metrics.get('baseline_character_count', 'N/A')}",
+            ])
+
+        lines.extend([
             f"Pipeline total payload: {pipeline_payload if pipeline_payload is not None else 'N/A'} bytes",
             f"Baseline total payload: {baseline_payload if baseline_payload is not None else 'N/A'} bytes",
         ])
+
+        if any(
+            task.get("ocr_validation_applied") is True
+            for task in pipeline_result.get("task_results", [])
+        ):
+            ocr_payload = ocr_payload_breakdown(pipeline_result) or {}
+            lines.extend([
+                f"OCR static payload: {format_bytes(ocr_payload.get('static_payload_bytes'))}",
+                f"OCR runtime payload: {format_bytes(ocr_payload.get('runtime_payload_bytes'))}",
+                f"OCR total payload: {format_bytes(ocr_payload.get('total_payload_bytes'))}",
+                f"OCR validation latency: {pipeline_result.get('metrics', {}).get('ocr_total_latency_ms', 'N/A')} ms",
+            ])
 
         groups = yolo_run_groups([pipeline_result])
         if groups:
@@ -1250,6 +1465,12 @@ def finalize_payload(
         )
     ]
 
+    # OCR evaluation requires successful paired answers, but does not
+    # require complete payload measurements.
+    paired_ocr_metrics = summarize_ocr_metrics(
+        successful_pairs
+    )
+
     summary = {
         "measurement_unit": (
             "one_image_one_question_one_request"
@@ -1350,6 +1571,9 @@ def finalize_payload(
                 )
                 if paired_ocr_similarity else None
             ),
+
+            # Additional OCR metrics preserve the original agreement fields.
+            "ocr_metrics": paired_ocr_metrics,
         },
 
         "overall_accuracy": accuracy,
@@ -1364,6 +1588,9 @@ def finalize_payload(
             for diagnostic in result["diagnostics"]
         ],
     }
+
+    if any("ocr_validation_enabled" in result for result in pipeline_results):
+        summary["ocr_validation"] = summarize_ocr_validation(paired_pipeline)
 
     summary["yolo_payloads"] = yolo_payload_summary(pipeline_results, baseline_results)
     summary["baseline_payload_totals"] = payload_run_totals(baseline_results)

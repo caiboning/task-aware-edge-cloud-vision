@@ -48,6 +48,9 @@ def parse_args(argv=None):
                         help="Run additional YOLO models in fixed benchmark mode.")
     parser.add_argument("--network", choices=["unknown", "available", "unavailable"], default="unknown")
     parser.add_argument("--allow-unverified-cloud", action="store_true")
+    parser.add_argument("--ocr-validation", action=argparse.BooleanOptionalAction,
+                        default=config.OCR_VALIDATION_ENABLED,
+                        help="Enable or disable local OCR dual validation.")
 
     args = parser.parse_args(argv)
 
@@ -87,12 +90,13 @@ def configure_models(args):
 def main(argv=None):
     args = parse_args(argv)
     configure_models(args)
+    config.OCR_VALIDATION_ENABLED = args.ocr_validation
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     configure_paths(args.image_dir, Path(OUTPUT_DIR) / args.strategy / args.mode / timestamp)
 
     from baseline import find_images, run_baseline
-    from toolbar.accuracy import run_accuracy
+    from toolbar.validated_accuracy import run_validated_accuracy
     from toolbar.logger import get_logger
     from toolbar.model_profiles import refresh_profiles
     from toolbar.payload_totals import finalize_payload, update_results, payload_run_totals
@@ -114,6 +118,7 @@ def main(argv=None):
     print(f"Question: {question}")
     print(f"Strategy: {args.strategy}")
     print(f"Mode: {args.mode}")
+    print(f"OCR validation: {'Enabled' if config.OCR_VALIDATION_ENABLED and args.strategy != 'cloud-only' else 'Disabled'}")
     print(f"Image directory: {config.IMAGE_DIR}")
     print(f"Output directory: {config.PIPELINE_OUTPUT_DIR}")
     print(f"Found {len(image_paths)} images.")
@@ -208,7 +213,7 @@ def main(argv=None):
         pipeline_results=pipeline_results
     )
 
-    accuracy, accuracy_results = run_accuracy(
+    accuracy, accuracy_results = run_validated_accuracy(
         config.PIPELINE_OUTPUT_DIR
     )
 

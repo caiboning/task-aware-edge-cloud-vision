@@ -1,4 +1,3 @@
-
 """Evaluate normalized answer agreement with the DeepSeek baseline."""
 
 import json
@@ -139,7 +138,7 @@ def list_similarity(pipeline_value, baseline_value):
     return len(pipeline_value & baseline_value) / len(union)
 
 
-def normalize_ocr(answer):
+def normalize_ocr(answer, preserve_structure=False):
     if answer is None:
         return None
 
@@ -180,23 +179,88 @@ def normalize_ocr(answer):
         text
     )
     if quoted_text:
-        text = quoted_text.group(1) or quoted_text.group(2)
+        if preserve_structure:
+            # Remove formatting markers without discarding other text
+            # or introducing artificial spaces between characters.
+            quoted_matches = list(re.finditer(
+                r"\*\*(.+?)\*\*|[\"“]([^\"”]+)[\"”]",
+                text
+            ))
+
+            # Preserve all transcribed segments when the answer consists
+            # entirely of quoted or Markdown-formatted text.
+            remaining_text = re.sub(
+                r"\*\*(.+?)\*\*|[\"“]([^\"”]+)[\"”]",
+                "",
+                text
+            )
+
+            if not remaining_text.strip():
+                text = re.sub(
+                    r"\*\*(.+?)\*\*|[\"“]([^\"”]+)[\"”]",
+                    lambda match: match.group(1) or match.group(2),
+                    text
+                )
+
+            elif re.search(
+                r"\b(?:word|text|label|sign|writing)\b.*?"
+                r"\b(?:reads?|says?|is)\b",
+                text
+            ):
+                # Retain quoted transcriptions from explanatory answers.
+                text = "".join(
+                    match.group(1) or match.group(2)
+                    for match in quoted_matches
+                ) if len(quoted_matches) == 1 else text
+
+            else:
+                # Preserve mixed formatted and unformatted OCR text.
+                text = re.sub(
+                    r"\*\*(.+?)\*\*|[\"“]([^\"”]+)[\"”]",
+                    lambda match: match.group(1) or match.group(2),
+                    text
+                )
+
+        else:
+            text = quoted_text.group(1) or quoted_text.group(2)
+
     else:
         if any(re.search(pattern, text) for pattern in no_text_patterns):
             return NO_READABLE_TEXT
 
-        described_text = re.search(
-            r"\b(?:word|text|label|sign|writing)\b.*?"
-            r"\b(?:reads?|says?|is)\s*[:=]?\s*"
-            r"(.+?)(?:[,.;!?]|$)",
-            text
-        )
+        if preserve_structure:
+            # Do not terminate transcription at internal punctuation,
+            # such as decimal points or time separators.
+            described_text = re.search(
+                r"\b(?:word|text|label|sign|writing)\b.*?"
+                r"\b(?:reads?|says?|is)\s*[:=]?\s*"
+                r"(.+)$",
+                text,
+                flags=re.DOTALL
+            )
+
+        else:
+            described_text = re.search(
+                r"\b(?:word|text|label|sign|writing)\b.*?"
+                r"\b(?:reads?|says?|is)\s*[:=]?\s*"
+                r"(.+?)(?:[,.;!?]|$)",
+                text
+            )
+
         if described_text:
             text = described_text.group(1)
 
-    normalized = " ".join(
-        re.findall(r"[^\W_]+", text, flags=re.UNICODE)
-    )
+    if preserve_structure:
+        # Preserve punctuation and existing character boundaries.
+        # Normalize only whitespace already present in the answer.
+        normalized = " ".join(text.split())
+
+    else:
+        # Preserve legacy normalization for historical agreement.
+        normalized = " ".join(
+            re.findall(r"[^\W_]+", text, flags=re.UNICODE)
+        )
+
     return normalized or None
 
 
@@ -228,6 +292,253 @@ def normalized_edit_similarity(pipeline_text, baseline_text):
 
     edit_distance = previous_row[-1]
     return 1 - edit_distance / max(len(pipeline_text), len(baseline_text))
+
+
+# ==============================
+# OCR Evaluation Metrics
+# ==============================
+
+def character_edit_distance(pipeline_text, baseline_text):
+    """Calculate the Levenshtein distance between two normalized texts."""
+
+    if len(pipeline_text) > len(baseline_text):
+        pipeline_text, baseline_text = baseline_text, pipeline_text
+
+    previous_row = list(range(len(pipeline_text) + 1))
+
+    for baseline_index, baseline_character in enumerate(
+        baseline_text,
+        start=1
+    ):
+        current_row = [baseline_index]
+
+        for pipeline_index, pipeline_character in enumerate(
+            pipeline_text,
+            start=1
+        ):
+            current_row.append(min(
+                current_row[-1] + 1,
+                previous_row[pipeline_index] + 1,
+                previous_row[pipeline_index - 1]
+                + (pipeline_character != baseline_character)
+            ))
+
+        previous_row = current_row
+
+    return previous_row[-1]
+
+
+def calculate_ocr_metrics(pipeline_value, baseline_value):
+    """Calculate additional OCR metrics from normalized answers only."""
+
+    if pipeline_value is None or baseline_value is None:
+        return None
+
+    pipeline_has_text = pipeline_value != NO_READABLE_TEXT
+    baseline_has_text = baseline_value != NO_READABLE_TEXT
+
+    pipeline_text = pipeline_value if pipeline_has_text else ""
+    baseline_text = baseline_value if baseline_has_text else ""
+
+    pipeline_words = Counter(pipeline_text.split())
+    baseline_words = Counter(baseline_text.split())
+
+    pipeline_word_count = sum(pipeline_words.values())
+    baseline_word_count = sum(baseline_words.values())
+
+    matched_word_count = sum(
+        (pipeline_words & baseline_words).values()
+    )
+
+    both_no_text = (
+        not pipeline_has_text
+        and not baseline_has_text
+    )
+
+    if both_no_text:
+        word_precision = 1.0
+        word_recall = 1.0
+        word_f1 = 1.0
+
+    else:
+        word_precision = (
+            matched_word_count / pipeline_word_count
+            if pipeline_word_count else 0.0
+        )
+
+        word_recall = (
+            matched_word_count / baseline_word_count
+            if baseline_word_count else 0.0
+        )
+
+        word_f1 = (
+            2 * word_precision * word_recall
+            / (word_precision + word_recall)
+            if word_precision + word_recall > 0
+            else 0.0
+        )
+
+    edit_distance = character_edit_distance(
+        pipeline_text,
+        baseline_text
+    )
+
+    if both_no_text:
+        character_error_rate = 0.0
+
+    elif not baseline_text:
+        character_error_rate = None
+
+    else:
+        character_error_rate = (
+            edit_distance / len(baseline_text)
+        )
+
+    return {
+        "exact_match": int(pipeline_value == baseline_value),
+        "word_precision": word_precision,
+        "word_recall": word_recall,
+        "word_f1": word_f1,
+        "character_error_rate": character_error_rate,
+        "character_edit_distance": edit_distance,
+        "pipeline_character_count": len(pipeline_text),
+        "baseline_character_count": len(baseline_text),
+        "pipeline_word_count": pipeline_word_count,
+        "baseline_word_count": baseline_word_count,
+        "matched_word_count": matched_word_count,
+        "pipeline_has_text": pipeline_has_text,
+        "baseline_has_text": baseline_has_text,
+        "text_presence_match": (
+            pipeline_has_text == baseline_has_text
+        ),
+        "both_no_text": both_no_text,
+    }
+
+
+def summarize_ocr_metrics(results):
+    """Summarize OCR metrics without changing existing agreement fields."""
+
+    metrics = [
+        result["ocr_metrics"]
+        for result in results
+        if result.get("ocr_metrics") is not None
+    ]
+
+    text_only_metrics = [
+        metric for metric in metrics
+        if not metric["both_no_text"]
+    ]
+
+    cer_metrics = [
+        metric for metric in metrics
+        if metric["character_error_rate"] is not None
+    ]
+
+    text_only_cer_metrics = [
+        metric for metric in text_only_metrics
+        if metric["character_error_rate"] is not None
+    ]
+
+    def average_percent(rows, field):
+        if not rows:
+            return None
+
+        return round(
+            sum(row[field] for row in rows)
+            / len(rows) * 100,
+            2
+        )
+
+    return {
+        "evaluated_images": len(metrics),
+
+        "text_only_evaluated_images": len(
+            text_only_metrics
+        ),
+
+        "cer_evaluated_images": len(cer_metrics),
+
+        "cer_not_evaluated_images": (
+            len(metrics) - len(cer_metrics)
+        ),
+
+        "text_only_cer_evaluated_images": len(
+            text_only_cer_metrics
+        ),
+
+        "exact_match_percent": average_percent(
+            metrics,
+            "exact_match"
+        ),
+
+        "average_word_precision_percent": average_percent(
+            metrics,
+            "word_precision"
+        ),
+
+        "average_word_recall_percent": average_percent(
+            metrics,
+            "word_recall"
+        ),
+
+        "average_word_f1_percent": average_percent(
+            metrics,
+            "word_f1"
+        ),
+
+        "average_character_error_rate_percent": average_percent(
+            cer_metrics,
+            "character_error_rate"
+        ),
+
+        "text_presence_agreement_percent": average_percent(
+            metrics,
+            "text_presence_match"
+        ),
+
+        "text_only_word_precision_percent": average_percent(
+            text_only_metrics,
+            "word_precision"
+        ),
+
+        "text_only_word_recall_percent": average_percent(
+            text_only_metrics,
+            "word_recall"
+        ),
+
+        "text_only_word_f1_percent": average_percent(
+            text_only_metrics,
+            "word_f1"
+        ),
+
+        "text_only_character_error_rate_percent": average_percent(
+            text_only_cer_metrics,
+            "character_error_rate"
+        ),
+
+        "both_no_text_images": sum(
+            metric["both_no_text"]
+            for metric in metrics
+        ),
+
+        "both_have_text_images": sum(
+            metric["pipeline_has_text"]
+            and metric["baseline_has_text"]
+            for metric in metrics
+        ),
+
+        "pipeline_only_text_images": sum(
+            metric["pipeline_has_text"]
+            and not metric["baseline_has_text"]
+            for metric in metrics
+        ),
+
+        "baseline_only_text_images": sum(
+            not metric["pipeline_has_text"]
+            and metric["baseline_has_text"]
+            for metric in metrics
+        ),
+    }
 
 
 def evaluate_answer(pipeline_result, baseline_result):
@@ -385,6 +696,41 @@ def run_accuracy(output_dir):
             else accuracy
         )
 
+        # Calculate additional OCR metrics without changing exact agreement.
+        ocr_metrics = None
+
+        if (
+            is_ocr
+            and accuracy is not None
+            and isinstance(pipeline_value, str)
+            and isinstance(baseline_value, str)
+        ):
+            # Normalize original answers independently for OCR metrics.
+            # Do not reuse legacy values that may contain artificial spaces.
+            ocr_pipeline_value = normalize_ocr(
+                task_results[0].get("answer", ""),
+                preserve_structure=True
+            )
+
+            ocr_baseline_value = normalize_ocr(
+                baseline_result.get("answer", ""),
+                preserve_structure=True
+            )
+
+            ocr_metrics = calculate_ocr_metrics(
+                ocr_pipeline_value,
+                ocr_baseline_value
+            )
+
+            if ocr_metrics is not None:
+                ocr_metrics["pipeline_normalized"] = (
+                    ocr_pipeline_value
+                )
+
+                ocr_metrics["baseline_normalized"] = (
+                    ocr_baseline_value
+                )
+
         results.append({
             "image": image,
             "task_type": pipeline_result.get("task_type"),
@@ -412,6 +758,7 @@ def run_accuracy(output_dir):
                 else "normalized_edit" if is_ocr
                 else None
             ),
+            "ocr_metrics": ocr_metrics,
         })
 
     evaluated = [
@@ -465,6 +812,9 @@ def run_accuracy(output_dir):
             )
             if ocr_results else None
         ),
+
+        # Additional OCR evaluation summary.
+        "ocr_metrics": summarize_ocr_metrics(results),
     }
 
     print("\n========== Cloud Agreement Accuracy ==========")
