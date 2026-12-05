@@ -97,7 +97,23 @@ def normalize_color(answer):
     return "|".join(sorted(found))
 
 
-# NEW: Normalize LIST answers to COCO object class sets.
+def object_name_forms(name):
+    """Recognize plural object names in free-form list answers."""
+    prefix, separator, word = name.rpartition(" ")
+    irregular = {"person": "people", "mouse": "mice", "knife": "knives",
+                 "sheep": "sheep", "skis": "skis", "scissors": "scissors"}
+    if word in irregular:
+        plural = irregular[word]
+    elif word.endswith("y") and len(word) > 1 and word[-2] not in "aeiou":
+        plural = word[:-1] + "ies"
+    elif word.endswith(("s", "x", "z", "ch", "sh")):
+        plural = word + "es"
+    else:
+        plural = word + "s"
+    return {name, prefix + separator + plural}
+
+
+# Normalize LIST answers to COCO object class sets.
 def normalize_list(answer):
     if answer is None:
         return None
@@ -106,17 +122,22 @@ def normalize_list(answer):
     if not text:
         return None
 
-    found = set()
+    matches = []
 
     for class_name in COCO_CLASSES:
-        aliases = [class_name] + CLASS_ALIASES.get(class_name, [])
+        aliases = {form for name in [class_name, *CLASS_ALIASES.get(class_name, [])]
+                   for form in object_name_forms(name)}
 
         for alias in aliases:
             pattern = r"(?<!\w)" + re.escape(alias) + r"(?!\w)"
 
-            if re.search(pattern, text):
-                found.add(class_name)
-                break
+            matches.extend((m.start(), m.end(), class_name) for m in re.finditer(pattern, text))
+
+    # A teddy bear is not also a bear; a hot dog is not also a dog.
+    found = {name for start, end, name in matches
+             if not any(other_start <= start and end <= other_end
+                        and other_end - other_start > end - start
+                        for other_start, other_end, _ in matches)}
 
     if not found:
         if re.search(

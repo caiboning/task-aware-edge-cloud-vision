@@ -130,7 +130,7 @@ BENCHMARK_OUTPUT = (
 
 # Maximum end-to-end latency per request.
 # None disables the hard latency constraint.
-ROUTING_LATENCY_BUDGET_MS = 4000
+ROUTING_LATENCY_BUDGET_MS = 1960
 
 # Fraction of available system memory reserved as headroom.
 ROUTING_MEMORY_HEADROOM_RATIO = 0.10

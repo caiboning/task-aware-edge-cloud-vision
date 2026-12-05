@@ -6,6 +6,7 @@ LOCAL_CATEGORIES = {
     "existence": ("EXISTENCE", "DETECTIONS", "ncnn"),
     "counting": ("COUNT", "DETECTIONS", "ncnn"),
     "listing": ("LIST", "DETECTIONS", "ncnn"),
+    "attribute_yolo": ("ATTRIBUTE", "CROP", "ncnn"),
 }
 
 YOLO_MODELS = {

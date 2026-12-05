@@ -449,6 +449,7 @@ def evaluate_candidate(
         ),
 
         "estimated_agreement": agreement,
+        "calibrated_execution_routes": historical.get("observed_execution_routes", []),
 
         "agreement_sample_count": agreement_count,
 

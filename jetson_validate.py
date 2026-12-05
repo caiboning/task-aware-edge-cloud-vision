@@ -84,7 +84,7 @@ else:
                  "--yolo-model" if is_yolo else "--vlm-model", job["model"]]
     else:
         args += ["--strategy", "device-aware", "--mode", "normal",
-                 "--network", "unavailable"]
+                 "--network", "available" if job.get("category") == "attribute_yolo" else "unavailable"]
     main.main(args)
 '''
 
@@ -180,7 +180,8 @@ def preflight(args):
     from toolbar.model_profiles import collect_profiles
 
     load_dotenv(ROOT / "models/DEEPSEEK/.env")
-    is_yolo = args.expected_task in YOLO_TASK_TYPES.values()
+    is_yolo = args.expected_task in YOLO_TASK_TYPES.values() or args.calibration_category == "attribute_yolo"
+    uses_cloud = args.calibration_category == "attribute_yolo"
     models = tuple(YOLO_MODELS) if is_yolo else MODELS
     if not is_yolo:
         config.VLM_COMPARISON_MODELS = MODELS
@@ -193,7 +194,7 @@ def preflight(args):
     require(device["device_type"] == "jetson" and device["shared_memory"] is True,
             "This validation requires a detected shared-memory Jetson.")
     backends = {"llama.cpp", "ncnn" if is_yolo else "ollama"}
-    if args.stage in {"all", "calibrate"}:
+    if args.stage in {"all", "calibrate"} or uses_cloud:
         backends.add("http_api")
     for backend in backends:
         packages = device["backend_dependencies"].get(backend, {})
@@ -208,7 +209,7 @@ def preflight(args):
         installed = {m.get("name") or m.get("model") for m in tags.get("models", [])}
         require(set(models).issubset(installed), f"Ollama is missing: {set(models) - installed}")
     key_present = bool(os.environ.get("DEEPSEEK_API_KEY"))
-    if args.stage in {"all", "calibrate"}:
+    if args.stage in {"all", "calibrate"} or (uses_cloud and args.stage == "validate"):
         require(key_present, "Set DEEPSEEK_API_KEY in models/DEEPSEEK/.env for benchmark evaluation.")
     versions = {}
     for package in ("llama-cpp-python", "ollama", "psutil", "ncnn", "ultralytics", "torch"):
@@ -258,11 +259,12 @@ def result_file(directory):
     return paths[0]
 
 
-def check_results(records, expected_count, model=None, negative=False, task_type=None):
+def check_results(records, expected_count, model=None, negative=False, task_type=None, category=None):
     from toolbar.payload_totals import model_key
 
-    is_yolo = task_type in YOLO_TASK_TYPES.values()
-    route = "DETECTIONS" if is_yolo else "FULL_IMAGE"
+    is_crop = category == "attribute_yolo"
+    is_yolo = task_type in YOLO_TASK_TYPES.values() or is_crop
+    route = "CROP" if is_crop else "DETECTIONS" if is_yolo else "FULL_IMAGE"
     candidates = YOLO_MODELS if is_yolo else MODELS
     stage = "yolo_detection" if is_yolo else "smolvlm_inference"
     require(len(records) == expected_count and records, "Missing or extra image results.")
@@ -274,8 +276,12 @@ def check_results(records, expected_count, model=None, negative=False, task_type
                     f"Negative control did not fail with NO_FEASIBLE_ROUTE: {record.get('image')}")
             continue
         actual_task = record.get("task_type")
-        require(record.get("status") == "SUCCESS" and record.get("route") == route
-                and actual_task in (set(YOLO_TASK_TYPES.values()) if is_yolo else {"TEXT", "ATTRIBUTE"})
+        actual_route = record.get("route")
+        route_matches = (record.get("requested_route") == "CROP"
+                         and actual_route in {"CROP", "DETECTIONS", "CLOUD_ANSWER"}) if is_crop else actual_route == route
+        allowed_tasks = {"ATTRIBUTE"} if is_crop else set(YOLO_TASK_TYPES.values()) if is_yolo else {"TEXT", "ATTRIBUTE"}
+        require(record.get("status") == "SUCCESS" and route_matches
+                and actual_task in allowed_tasks
                 and (task_type is None or actual_task == task_type),
                 f"Expected a successful local {route} task: {record.get('image')}. "
                 "Crop, cloud, and multi-task routes need separate calibration.")
@@ -283,6 +289,12 @@ def check_results(records, expected_count, model=None, negative=False, task_type
         stages = record.get("runtime_metrics", [])
         answering = [s for s in stages if s.get("stage") in
                      {"smolvlm_inference", "deepseek_cloud_inference", "yolo_detection"}]
+        cloud_calls = [s for s in answering if s["stage"] == "deepseek_cloud_inference"]
+        if is_crop:
+            require(len(cloud_calls) == (0 if actual_route == "DETECTIONS" else 1),
+                    "Attribute route has unexpected cloud calls.")
+            require(all(s.get("model") for s in cloud_calls), "Missing cloud model identity.")
+            answering = [s for s in answering if s["stage"] != "deepseek_cloud_inference"]
         expected_calls = 1 if is_yolo else sum(t.get("vlm_calls", 1) for t in record.get("task_results", [{}]))
         require(answering and len(answering) == expected_calls
                 and all(s["stage"] == stage for s in answering),
@@ -296,13 +308,21 @@ def check_results(records, expected_count, model=None, negative=False, task_type
             require(selection.get("selection_status") == "SELECTED"
                     and candidate.get("status") == "ELIGIBLE", "Selected candidate is not eligible.")
             models = candidate.get("models", [])
+            if is_crop:
+                clouds = [m for m in models if m.get("inference_backend") == "http_api"]
+                require(candidate.get("route") == "CROP" and len(clouds) == 1
+                        and all(s["model"] == clouds[0]["model_id"] for s in cloud_calls),
+                        "Actual cloud model does not match the selected crop route.")
+                models = [m for m in models if m.get("inference_backend") != "http_api"]
             require(len(models) == 1, "Expected one selected model.")
             selected = models[0]["model_id"]
         require(selected in candidates and all((model_key(s) if is_yolo else s.get("model")) == selected
                                                for s in answering),
                 "Actual inference model does not match the selected model.")
-        require(record.get("payload_metrics", {}).get("network_payload_bytes") == 0,
-                "Local route must have zero network payload.")
+        network_bytes = record.get("payload_metrics", {}).get("network_payload_bytes")
+        require((isinstance(network_bytes, (int, float)) and network_bytes > 0)
+                if is_crop and cloud_calls else network_bytes == 0,
+                "Network payload does not match the executed route.")
     require(len(observed_tasks) <= 1, "The question produced inconsistent task classifications.")
     return next(iter(observed_tasks), None)
 
@@ -344,24 +364,30 @@ def check_negative_log(path, expected_count, models=MODELS, route="FULL_IMAGE"):
                 "Negative control must reject all calibrated local candidates for latency.")
 
 
-def checked_history(data, device_id, reference_model, models=MODELS, *, question=QUESTION, task_type="TEXT"):
+def checked_history(data, device_id, reference_model, models=MODELS, *, question=QUESTION, task_type="TEXT", category=None):
     require(data.get("stage_profiles") and data.get("pipeline_runs"), "Missing calibration records")
     from toolbar.performance_summary import build_performance_profiles
 
-    profiles = build_performance_profiles(data)
-    is_yolo = task_type in YOLO_TASK_TYPES.values()
+    profiles = build_performance_profiles(data, category=category, reference_model=reference_model)
+    is_crop = category == "attribute_yolo"
+    is_yolo = task_type in YOLO_TASK_TYPES.values() or is_crop
     backend = "ncnn" if is_yolo else "ollama"
-    route_name = "DETECTIONS" if is_yolo else "FULL_IMAGE"
+    route_name = "CROP" if is_crop else "DETECTIONS" if is_yolo else "FULL_IMAGE"
     for model in models:
         memory = [p for p in profiles["memory"] if p["model_id"] == model
                   and p["device_id"] == device_id and p["model_state"] == "cold"
                   and p["inference_backend"] == backend
                   and p["benchmark_question"] == question
                   and p["observed_additional_memory_bytes"]["count"] >= 3]
+        expected_models = [{"model_id": model, "inference_backend": backend}]
+        if is_crop:
+            expected_models.append({"model_id": reference_model, "inference_backend": "http_api"})
         routes = [p for p in profiles["routes"] if p["device_id"] == device_id
                   and p["task_type"] == task_type and p["route"] == route_name
-                  and p["models"] == [{"model_id": model, "inference_backend": backend}]]
-        require(len(memory) == 1 and len(routes) == 1, f"Missing calibration records for {model}")
+                  and sorted(p["models"], key=lambda m: m["model_id"]) == sorted(expected_models, key=lambda m: m["model_id"])]
+        require(len(memory) == 1 and len(routes) == 1,
+                f"Missing calibration records for {model}. "
+                + ("Attribute calibration needs images with a visible target and a successful crop." if is_crop else ""))
         route = routes[0]
         require(route["end_to_end_latency_ms"]["count"] > 0, f"Missing E2E latency for {model}")
         require(any(a["reference_models"] == [reference_model] and a["count"] > 0
@@ -389,6 +415,7 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.category == "ocr":
         args.category = "text"
+    args.calibration_category = args.category if args.category in LOCAL_CATEGORIES else None
     args.expected_task = LOCAL_TASK_TYPES.get(args.category)
     if args.category in {"all", "vlm", "yolo"} and args.question is not None:
         parser.error("--question requires a single category")
@@ -436,7 +463,7 @@ def publish_category_history(profile, category, history_dir):
     manifest = read_json(history_dir / "calibration_manifest.json")
     require(manifest.get("status") == "COMPLETE", "Cannot publish incomplete calibration")
     task_type, route, _ = LOCAL_CATEGORIES[category]
-    models = tuple(YOLO_MODELS) if category in YOLO_CATEGORIES else MODELS
+    models = tuple(YOLO_MODELS) if LOCAL_CATEGORIES[category][2] == "ncnn" else MODELS
     require(manifest.get("task_type") == task_type, "Wrong calibration task type")
     question = manifest["question"]
     require(history_dir == question_profile_dir(profile, question), "Question profile mismatch")
@@ -449,6 +476,14 @@ def publish_category_history(profile, category, history_dir):
                 for k in ("stage_profiles", "pipeline_runs")), "Missing calibration measurements")
     target = profile / "model_profiles.json"
     previous = read_json(target) if target.exists() else {}
+    if previous and "category" not in previous:
+        # Keep the old single-model benchmark, but do not mix it into calibration.
+        backup = profile / "legacy_model_profiles.json"
+        if backup.exists():
+            require(backup.read_bytes() == target.read_bytes(), "Legacy history backup already differs; use a separate --profile-dir")
+        else:
+            shutil.copy2(target, backup)
+        previous = {}
     require(not previous or (previous.get("category") == category
             and previous.get("compatibility") == compatibility),
             "Category profile has incompatible device/model settings; use a separate --profile-dir")
@@ -517,6 +552,7 @@ def run_categories(args):
                 question_args.question = question
                 question_args.profile_dir = profile
                 question_args.expected_task = LOCAL_TASK_TYPES[category]
+                question_args.calibration_category = category
                 code = run_question(question_args)
                 detail_path = history_dir / "sessions" / args.stage / "summary.json"
                 summary["detail"] = str(detail_path)
@@ -566,9 +602,10 @@ def run_categories(args):
 
 def run_question(args):
     """Run one question's calibration/validation without reparsing CLI arguments."""
-    is_yolo = args.expected_task in YOLO_TASK_TYPES.values()
+    is_crop = args.calibration_category == "attribute_yolo"
+    is_yolo = args.expected_task in YOLO_TASK_TYPES.values() or is_crop
     models = tuple(YOLO_MODELS) if is_yolo else MODELS
-    route_name = "DETECTIONS" if is_yolo else "FULL_IMAGE"
+    route_name = "CROP" if is_crop else "DETECTIONS" if is_yolo else "FULL_IMAGE"
     profile_dir = question_profile_dir(args.profile_dir, args.question)
     if args.print_profile_dir:
         print(profile_dir)
@@ -591,13 +628,14 @@ def run_question(args):
             from toolbar import config
 
         base = {"models": models, "family": "yolo" if is_yolo else "vlm",
+                "category": args.calibration_category,
                 "question": args.question, "profile_dir": str(profile_dir)}
         task_type = args.expected_task
         if args.stage in {"calibrate", "all"}:
             # Reset only this question's history after preflight checks pass.
             write_json(profile_path, {"models": {}, "stage_profiles": [], "pipeline_runs": []})
             manifest = {"datasets": datasets, "environment": environment,
-                        "question": args.question, "status": "IN_PROGRESS"}
+                        "question": args.question, "category": args.calibration_category, "status": "IN_PROGRESS"}
             write_json(profile_dir / "calibration_manifest.json", manifest)
             print(f"Started fresh calibration history: {profile_path}", flush=True)
             for index, model in enumerate(models):
@@ -616,7 +654,8 @@ def run_question(args):
                             "image_dir": str(args.cal_dir), "output_dir": str(output)},
                            session / f"{label}_benchmark.log")
                 results = read_json(result_file(output))
-                task_type = check_results(results, len(datasets["calibration"]), model=model, task_type=task_type)
+                task_type = check_results(results, len(datasets["calibration"]), model=model, task_type=task_type,
+                                          category=args.calibration_category)
                 history = read_json(profile_path)
                 associated = {r.get("run_id"): r for r in history.get("pipeline_runs", [])}
                 for result in results:
@@ -627,7 +666,7 @@ def run_question(args):
                             and evaluation.get("reference_models") == [environment["reference_model"]],
                             "Benchmark association/quality evaluation failed; inspect benchmark logs.")
                 checked_history(history, device_id, environment["reference_model"], models[:index + 1],
-                                question=args.question, task_type=task_type)
+                                question=args.question, task_type=task_type, category=args.calibration_category)
                 summary["completed"].append(model)
             manifest.update(status="COMPLETE", task_type=task_type)
             write_json(profile_dir / "calibration_manifest.json", manifest)
@@ -642,7 +681,7 @@ def run_question(args):
 
         if args.stage != "check":
             profiles = checked_history(read_json(profile_path), device_id, environment["reference_model"], models,
-                                       question=args.question, task_type=task_type)
+                                       question=args.question, task_type=task_type, category=args.calibration_category)
             write_json(session / "performance_profiles.json", profiles)
 
         if args.stage in {"validate", "all"}:
@@ -664,7 +703,8 @@ def run_question(args):
                             "output_dir": str(output)}, session / f"{kind}.log")
                 path = result_file(output)
                 results = read_json(path)
-                check_results(results, len(datasets["evaluation"]), negative=kind == "negative", task_type=task_type)
+                check_results(results, len(datasets["evaluation"]), negative=kind == "negative", task_type=task_type,
+                              category=args.calibration_category)
                 if kind == "negative":
                     check_negative_log(path.parent / "pipeline.log", len(results), models=models, route=route_name)
                 summary[kind] = {"results": str(path), "images": len(results),
@@ -676,7 +716,7 @@ def run_question(args):
             print("Run main.py with this calibration:")
             print(shlex.join([sys.executable, "main.py", "--strategy", "device-aware", "--mode", "normal",
                               "--profile-dir", str(profile_dir), "--image-dir", str(args.eval_dir),
-                              "--network", "unavailable", "--question", args.question]))
+                              "--network", "available" if is_crop else "unavailable", "--question", args.question]))
         return 0
     except Exception as error:
         summary["status"] = "FAILED"

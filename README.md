@@ -173,6 +173,7 @@ it selects the published history for the actual route:
 | `EXISTENCE` + `DETECTIONS` | `categories/existence/model_profiles.json` |
 | `COUNT` + `DETECTIONS` | `categories/counting/model_profiles.json` |
 | `LIST` + `DETECTIONS` | `categories/listing/model_profiles.json` |
+| `ATTRIBUTE` + planned `CROP` | `categories/attribute_yolo/model_profiles.json` |
 
 The question does not need to match a calibration question exactly. Within the
 selected category, latency and cloud agreement come from the recorded runs;
@@ -196,9 +197,10 @@ python main.py --strategy device-aware --mode normal \
 `--profile-dir` can override the calibration root, point to its `categories`
 directory, or point directly to a published category directory. A direct legacy
 question directory remains supported and retains exact-question memory lookup.
-YOLO uses its own three category histories. Crop and cloud routes do not reuse
-these local VLM/YOLO category histories.
-For example, a car-color question routed to `CROP` does not use `attribute_vlm`.
+YOLO detection tasks use their own three category histories. Targeted color
+questions routed to `CROP` use `attribute_yolo`, which calibrates the detector
+and cloud-answer procedure together. Full-image attributes use `attribute_vlm`.
+Standalone cloud routes do not borrow these category histories.
 The chosen category, source directory, and calibration questions are recorded in
 `device_selection.calibration`. Runtime records go to the current results
 directory; calibration files are read without being modified. Running `main.py`
@@ -214,10 +216,11 @@ from the repository root using a Jetson Python environment with the project
 dependencies installed.
 
 The strict calibration workflow supports single local `FULL_IMAGE` VLM tasks
-(OCR and supported color attributes) and `DETECTIONS` YOLO tasks (existence,
-counting, and listing). Without `--category`, the script defaults to the VLM
-workflow. The separate crop/cloud category benchmarks do not provide the same
-local resource calibration. Multi-task requests are not supported.
+(OCR and supported color attributes), `DETECTIONS` YOLO tasks (existence,
+counting, and listing), and targeted color attributes through `attribute_yolo`.
+Without `--category`, the script defaults to the VLM workflow. The standalone
+cloud category remains a benchmark-only experiment. Multi-task requests are
+not supported.
 
 Use the YOLO group to calibrate all three task categories with YOLO11n, YOLO11s,
 and YOLOv8n:
@@ -258,8 +261,9 @@ calibration. Different questions remain separate below that category. Repeating
 the same question replaces its measurements and stage session; publishing
 replaces only that question's contribution to the aggregate. A failed attempt
 leaves the last successfully published category history available. Older YOLO
-benchmark-only files are not complete resource calibrations; keep them in a
-separate location and generate fresh category calibration before automatic routing.
+benchmark-only files are not complete resource calibrations. When a new category
+calibration is published, an old untagged file is preserved once as
+`legacy_model_profiles.json` rather than mixed into the new aggregate.
 
 After calibration, `main.py` selects the category and model automatically:
 
@@ -271,6 +275,40 @@ python main.py --strategy device-aware --mode normal \
 python main.py --strategy device-aware --mode normal \
   --network unavailable --question "What objects are in the image?"
 ```
+
+For targeted attributes, calibrate all three detectors separately with a fixed
+DeepSeek backend. This category is explicit; `--category yolo` still selects only
+the three local detection tasks:
+
+```bash
+python jetson_validate.py --category attribute_yolo --stage calibrate
+python jetson_validate.py --category attribute_yolo --stage validate
+
+python main.py --strategy device-aware --mode normal \
+  --network available --question "What color is the car?"
+```
+
+The default attribute question is `What color is the car?`. Both calibration and
+validation require a working DeepSeek connection. Each detector must have at
+least one successful crop/cloud-answer sample; a set containing only absent
+targets cannot establish crop-route performance. Use images containing the
+requested target, or choose another supported target with `--question`.
+
+Attribute history groups the complete planned `CROP` procedure for each
+YOLO + DeepSeek pair. It preserves the actual outcome counts: `DETECTIONS` when
+the target is absent, `CROP` when cropping succeeds, and `CLOUD_ANSWER` when a
+fixed benchmark falls back to a full image. The router uses the recorded
+end-to-end latency and agreement for this procedure, plus that YOLO model's
+memory measurements. Runtime allows full-image fallback only when that same
+candidate's calibration includes a successful `CLOUD_ANSWER` outcome; otherwise
+an unavailable crop remains an error. Actual stage records are not relabeled as
+cloud calls when no cloud request occurred.
+
+LIST evaluation recognizes singular/plural COCO class names (for example,
+`giraffe` and `giraffes`) and prefers compound names such as `teddy bear` over
+an overlapping `bear` match. An unrecognizable answer is still excluded from
+quality evaluation rather than counted as agreement. Rerun a previously failed
+listing calibration to generate complete records for all three detectors.
 
 The script uses the existing image directories (subdirectories are supported):
 
@@ -395,5 +433,5 @@ python main.py --strategy device-aware --mode normal \
 it does not search legacy question subdirectories.
 Three resource samples and a small image set are sufficient only for a workflow
 check, not a statistically sufficient evaluation. Cloud agreement is not accuracy
-against human ground truth. This script does not validate multi-task requests or
-crop routes.
+against human ground truth. The strict crop workflow currently covers supported
+color attributes; multi-task requests are not validated.

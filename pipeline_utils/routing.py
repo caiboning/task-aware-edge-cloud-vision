@@ -57,10 +57,12 @@ def load_calibration_profiles(profile_dir):
             raise ValueError(f"Invalid {category} calibration: {directory}")
         # Publication adds category tags. Never mix another route/category's evidence.
         history = {
+            "category": category,
+            "compatibility": data.get("compatibility", {}),
             "pipeline_runs": [r for r in data.get("pipeline_runs", [])
                               if r.get("category") == category
                               and r.get("task_type") == task_type
-                              and r.get("route") == route],
+                              and r.get("requested_route" if category == "attribute_yolo" else "route") == route],
             "stage_profiles": [r for r in data.get("stage_profiles", [])
                                if r.get("category") == category
                                and r.get("inference_backend") == backend],
@@ -74,7 +76,17 @@ def load_calibration_profiles(profile_dir):
         }
         logger.info("Loaded %s calibration: %s", category, directory)
     # A direct category must not leak into other task routes as a legacy profile.
-    legacy = build_performance_profiles(direct if not direct.get("category") else {})
+    manifest_path = root / "calibration_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig")) if manifest_path.is_file() else {}
+    if not direct.get("category") and manifest.get("category") == "attribute_yolo":
+        if manifest.get("status") != "COMPLETE":
+            raise ValueError(f"Incomplete attribute calibration: {root}")
+        legacy = build_performance_profiles(direct, category="attribute_yolo",
+                                            reference_model=manifest["environment"]["reference_model"])
+        legacy["calibration"] = {"category": "attribute_yolo", "profile_dir": str(root.resolve()),
+                                 "memory_scope": "exact_question", "benchmark_questions": [manifest["question"]]}
+    else:
+        legacy = build_performance_profiles(direct if not direct.get("category") else {})
     return legacy, snapshots
 
 
