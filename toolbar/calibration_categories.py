@@ -7,7 +7,10 @@ LOCAL_CATEGORIES = {
     "counting": ("COUNT", "DETECTIONS", "ncnn"),
     "listing": ("LIST", "DETECTIONS", "ncnn"),
     "attribute_yolo": ("ATTRIBUTE", "CROP", "ncnn"),
+    "text_yolo": ("TEXT", "CROP", "ncnn"),
 }
+
+CROP_CATEGORIES = {name: spec[0] for name, spec in LOCAL_CATEGORIES.items() if spec[1] == "CROP"}
 
 YOLO_MODELS = {
     "YOLO11n": "yolo11n_ncnn_model",

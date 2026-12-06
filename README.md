@@ -252,6 +252,7 @@ it selects the published history for the actual route:
 | `COUNT` + `DETECTIONS` | `categories/counting/model_profiles.json` |
 | `LIST` + `DETECTIONS` | `categories/listing/model_profiles.json` |
 | `ATTRIBUTE` + planned `CROP` | `categories/attribute_yolo/model_profiles.json` |
+| `TEXT` + planned `CROP` | `categories/text_yolo/model_profiles.json` |
 
 The question does not need to match a calibration question exactly. Within the
 selected category, latency and task-specific accuracy come from the recorded runs;
@@ -277,7 +278,8 @@ directory, or point directly to a published category directory. A direct legacy
 question directory remains supported and retains exact-question memory lookup.
 YOLO detection tasks use their own three category histories. Targeted color
 questions routed to `CROP` use `attribute_yolo`, which calibrates the detector
-and cloud-answer procedure together. Full-image attributes use `attribute_vlm`.
+and cloud-answer procedure together. Targeted OCR uses the corresponding
+`text_yolo` history. Full-image attributes use `attribute_vlm`.
 Standalone cloud routes do not borrow these category histories.
 The chosen category, source directory, and calibration questions are recorded in
 `device_selection.calibration`. Runtime records go to the current results
@@ -295,7 +297,8 @@ dependencies installed.
 
 The strict calibration workflow supports single local `FULL_IMAGE` VLM tasks
 (OCR and supported color attributes), `DETECTIONS` YOLO tasks (existence,
-counting, and listing), and targeted color attributes through `attribute_yolo`.
+counting, and listing), targeted color attributes through `attribute_yolo`, and
+targeted OCR through `text_yolo`.
 Without `--category`, the script defaults to the VLM workflow. The standalone
 cloud category remains a benchmark-only experiment. Multi-task requests are
 not supported.
@@ -387,6 +390,125 @@ LIST evaluation recognizes singular/plural COCO class names (for example,
 an overlapping `bear` match. An unrecognizable answer is still excluded from
 quality evaluation rather than counted as agreement. Rerun a previously failed
 listing calibration to generate complete records for all three detectors.
+
+### YOLO-based OCR calibration
+
+`text_yolo` calibrates `TEXT` with the planned `CROP` route and the `ncnn`
+backend. It shares the attribute crop calibration workflow: YOLO11n, YOLO11s,
+and YOLOv8n each receive cold/warm resource measurements and a fixed benchmark.
+YOLO localizes the requested object; DeepSeek reads the text from its crop.
+This is separate from `text`, which uses a local VLM on the full image.
+
+```bash
+python jetson_validate.py --category text_yolo --stage calibrate
+python jetson_validate.py --category text_yolo --stage validate
+
+# Use the same custom question for calibration and validation.
+python jetson_validate.py --category text_yolo --stage calibrate \
+  --question "Read the text on the bottle." --cal-dir data/images_test
+python jetson_validate.py --category text_yolo --stage validate \
+  --question "Read the text on the bottle." --eval-dir data/images_test_all
+
+# Main chooses the TEXT + CROP category after question classification.
+python main.py --strategy device-aware --mode normal --network available \
+  --question "Read the text on the bus." --image-dir data/images_test_all
+```
+
+The default question is `Read the text on the bus.` Use calibration images with
+at least one visible target that each detector can crop successfully. A dataset
+containing only missing targets cannot establish crop-route performance. The
+question must classify as targeted OCR on a supported object; `Read text` without
+a target belongs to the VLM `text` category instead. Both crop calibration and
+validation require a working cloud connection and API key, but no Ollama models.
+
+Quality uses the same Word-level F1 function as `accuracy.py`, including its
+existing empty/no-readable-text rules and OCR validation behavior. Statistics
+group the entire planned procedure by detector plus cloud reference, preserving
+the actual `DETECTIONS` (target absent), `CROP`, and `CLOUD_ANSWER` outcomes. A
+missing crop can fall back to the full image only if the selected detector's
+calibration recorded that outcome. Network, memory, latency, and minimum accuracy
+constraints retain their existing behavior; an unavailable network makes this
+crop route infeasible.
+
+Completed records are published to `categories/text_yolo/model_profiles.json`.
+Question histories remain separate underneath that directory. Neither `text`
+nor `attribute_yolo` histories are overwritten or reused as OCR crop evidence.
+`--category all` includes `text_yolo`; the existing `--category yolo` group still
+means existence, counting, and listing, without adding cloud crop validation.
+
+Both OCR categories have one category-level aggregate, just like the other
+local categories:
+
+```text
+outputs/jetson_calibration/categories/
+  text/model_profiles.json        # Four VLM candidates: 2B, 4B, 8B, 32B
+  text_yolo/model_profiles.json   # Three detectors: YOLO11n, YOLO11s, YOLOv8n
+```
+
+Calibration attempts every candidate sequentially even if one fails. Progress
+prints `Calibrating model N/total` and records each model's status in the session
+summary and question manifest. Each candidate is checked independently; a failed
+first detector cannot prevent measurements of the remaining detectors. The stage
+still exits unsuccessfully if any required candidate fails.
+
+When no successful category aggregate exists yet, a failed calibration writes a
+category-level progress snapshot with `calibration_status: INCOMPLETE`. It contains
+the actual records plus `calibration_progress` with required models, completed
+models, per-model status/run counts, and errors. `NOT_RUN` means there are no
+records for that candidate, while `NOT_VERIFIED` identifies older records without
+a confirmed passing status. Main skips this snapshot, including when passed its
+directory directly; a direct incomplete question directory is also rejected.
+Only a complete calibration becomes eligible history (`calibration_status:
+COMPLETE`). If an older successful category aggregate already exists, it remains
+unchanged and the new failure details stay in the question/session files.
+
+If all images produce target-absent `DETECTIONS`, running all three detectors
+still cannot establish crop performance. Use images with the requested object
+that can be cropped, or choose a supported target actually present in the dataset
+with `--question`. Do not replace the crop requirement with absent-target scores.
+
+### OCR cloud reference recovery
+
+A text VLM calibration can fail even when local inference succeeds. One observed
+failure was a DeepSeek reference exhausting its 4096-token output budget before
+returning an answer. The calibration must not treat that missing reference as a
+zero score or publish the incomplete calibration as successful.
+
+Fixed calibration benchmarks now retry failed references for successful `TEXT`
+results at most twice by default, including `text_yolo`. Successful reference
+answers and local predictions are reused. Output-limit failures double the
+reference budget (normally 4096 → 8192 → 16384); other failures retry at the
+original budget. The cap is 16384 or the user's original budget if larger.
+This override is local to the retry and is restored afterward. Ordinary main.py
+benchmarks and non-OCR calibration keep their existing behavior.
+
+Each `reference_retry_*` directory preserves the prior baseline JSON, retry
+settings, and retry results/report. The merged baseline and a new baseline report
+are written before normal accuracy evaluation and profile association. Successful
+attempts supply the final reference metrics; failed-attempt artifacts remain
+available separately. Local latency, memory, and payload measurements are not
+rerun or replaced. Persisting failures still stop calibration, now identifying
+the image and reference error. An invalid successful answer is not retried or
+assigned a fabricated score.
+
+```bash
+# Rerun the incomplete full-image text calibration with bounded reference recovery.
+python jetson_validate.py --category text --stage calibrate --reference-retries 2
+python jetson_validate.py --category text --stage validate
+
+# Disable reference retries if desired (accepted range: 0–3).
+python jetson_validate.py --category text --stage calibrate --reference-retries 0
+
+# Offline regression tests; no model loading or cloud requests.
+python -m unittest test.test_text_calibration test.test_attribute_calibration \
+  test.test_yolo_calibration test.test_jetson_validate test.test_category_routing \
+  test.test_unified_accuracy -q
+```
+
+Starting `calibrate` again retains the existing replacement behavior for that
+question/session; this is not a resume option for an older failed session. Other
+categories remain untouched, and the last successfully published category profile
+remains available until a replacement calibration completes.
 
 The script uses the existing image directories (subdirectories are supported):
 
@@ -512,4 +634,4 @@ it does not search legacy question subdirectories.
 Three resource samples and a small image set are sufficient only for a workflow
 check, not a statistically sufficient evaluation. Cloud agreement is not accuracy
 against human ground truth. The strict crop workflow currently covers supported
-color attributes; multi-task requests are not validated.
+color attributes and targeted OCR; multi-task requests are not validated.

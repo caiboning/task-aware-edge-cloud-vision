@@ -7,7 +7,7 @@ from statistics import mean
 
 from toolbar import config
 from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, valid_accuracy_score
-from toolbar.calibration_categories import LOCAL_CATEGORIES
+from toolbar.calibration_categories import CROP_CATEGORIES, LOCAL_CATEGORIES
 from toolbar.payload_totals import model_key
 
 
@@ -91,7 +91,7 @@ def stage_identity(stage):
 # Route Performance
 # ==============================
 
-def aggregate_routes(runs, *, crop_reference_model=None):
+def aggregate_routes(runs, *, crop_reference_model=None, crop_task_type="ATTRIBUTE"):
     groups = defaultdict(list)
 
     counts = Counter(
@@ -132,7 +132,7 @@ def aggregate_routes(runs, *, crop_reference_model=None):
             # route. Keep actual stages and outcomes for reporting and timing.
             detectors = [m for m in models if m[1] == "ncnn"]
             clouds = [m for m in models if m[1] == "http_api"]
-            if (task != "ATTRIBUTE" or run.get("requested_route") != "CROP"
+            if (task != crop_task_type or run.get("requested_route") != "CROP"
                     or route not in {"CROP", "DETECTIONS", "CLOUD_ANSWER"}
                     or len(detectors) != 1
                     or any(m[1] not in {"ncnn", "http_api"} for m in models)
@@ -450,12 +450,13 @@ def build_performance_profiles(data=None, *, category=None, reference_model=None
 
     category = category or data.get("category")
     reference_model = reference_model or data.get("compatibility", {}).get("reference_model")
-    if category == "attribute_yolo" and not reference_model:
-        raise ValueError("Attribute YOLO calibration requires its cloud reference model.")
+    if category in CROP_CATEGORIES and not reference_model:
+        raise ValueError("Crop YOLO calibration requires its cloud reference model.")
     return {
         "routes": aggregate_routes(
             data.get("pipeline_runs", []),
-            crop_reference_model=reference_model if category == "attribute_yolo" else None,
+            crop_reference_model=reference_model if category in CROP_CATEGORIES else None,
+            crop_task_type=CROP_CATEGORIES.get(category),
         ),
 
         "memory": aggregate_memory(

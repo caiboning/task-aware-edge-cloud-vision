@@ -49,7 +49,7 @@ class JetsonValidationTests(unittest.TestCase):
         self.assertEqual(validation.parse_args([]).question, validation.QUESTION)
 
     def test_vlm_group_and_ocr_alias(self):
-        self.assertEqual(len(validation.CATEGORY_QUESTIONS), 7)
+        self.assertEqual(len(validation.CATEGORY_QUESTIONS), 8)
         self.assertEqual(validation.parse_args(["--category", "ocr"]).category, "text")
         for category in validation.CATEGORY_QUESTIONS:
             self.assertEqual(validation.parse_args(["--category", category, "--question", "custom"]).question, "custom")
@@ -221,7 +221,7 @@ class JetsonValidationTests(unittest.TestCase):
 
                 with patch.object(validation, "run_worker", side_effect=inspect_reset) as worker:
                     self.assertEqual(validation.main(["--stage", stage, "--profile-dir", directory]), 1)
-                    worker.assert_called_once()
+                    self.assertEqual(worker.call_count, len(validation.MODELS))
                 self.assertEqual(validation.read_json(artifact)["status"], "FAILED")
                 self.assertEqual(list((root / "sessions").iterdir()), [old_session])
 

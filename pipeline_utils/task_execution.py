@@ -2,6 +2,7 @@ import re
 import time
 
 from toolbar import config
+from toolbar.calibration_categories import CROP_CATEGORIES
 from toolbar.logger import get_logger
 from toolbar.router import parse_presence_answer
 from toolbar.detection_answer import (
@@ -121,7 +122,7 @@ def execute_tasks(
 
                     candidate = (selection or {}).get("selected_candidate") or {}
                     calibrated_fallback = (
-                        (selection or {}).get("calibration", {}).get("category") == "attribute_yolo"
+                        (selection or {}).get("calibration", {}).get("category") in CROP_CATEGORIES
                         and "CLOUD_ANSWER" in candidate.get("calibrated_execution_routes", [])
                     )
                     if routing_context is not None and not calibrated_fallback:

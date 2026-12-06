@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 
 from toolbar import config
-from toolbar.calibration_categories import LOCAL_CATEGORIES
+from toolbar.calibration_categories import CROP_CATEGORIES, LOCAL_CATEGORIES
 from toolbar.logger import get_logger
 from toolbar.payload_totals import model_key
 from toolbar.router import route_task
@@ -48,6 +48,9 @@ def load_calibration_profiles(profile_dir):
         data = direct if directory == root else read(directory)
         if not data:
             continue
+        if data.get("calibration_status", "COMPLETE") != "COMPLETE":
+            logger.warning("Incomplete %s calibration at %s; finish calibration before routing", category, directory)
+            continue
         if "category" not in data:
             logger.warning("Unpublished %s history at %s; rerun jetson_validate.py "
                            "--category %s --stage calibrate", category, directory, category)
@@ -62,7 +65,7 @@ def load_calibration_profiles(profile_dir):
             "pipeline_runs": [r for r in data.get("pipeline_runs", [])
                               if r.get("category") == category
                               and r.get("task_type") == task_type
-                              and r.get("requested_route" if category == "attribute_yolo" else "route") == route],
+                              and r.get("requested_route" if category in CROP_CATEGORIES else "route") == route],
             "stage_profiles": [r for r in data.get("stage_profiles", [])
                                if r.get("category") == category
                                and r.get("inference_backend") == backend],
@@ -78,12 +81,14 @@ def load_calibration_profiles(profile_dir):
     # A direct category must not leak into other task routes as a legacy profile.
     manifest_path = root / "calibration_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig")) if manifest_path.is_file() else {}
-    if not direct.get("category") and manifest.get("category") == "attribute_yolo":
+    if not direct.get("category") and manifest.get("category") in LOCAL_CATEGORIES and manifest.get("status") != "COMPLETE":
+        raise ValueError(f"Incomplete calibration: {root}")
+    if not direct.get("category") and manifest.get("category") in CROP_CATEGORIES:
         if manifest.get("status") != "COMPLETE":
-            raise ValueError(f"Incomplete attribute calibration: {root}")
-        legacy = build_performance_profiles(direct, category="attribute_yolo",
+            raise ValueError(f"Incomplete crop calibration: {root}")
+        legacy = build_performance_profiles(direct, category=manifest["category"],
                                             reference_model=manifest["environment"]["reference_model"])
-        legacy["calibration"] = {"category": "attribute_yolo", "profile_dir": str(root.resolve()),
+        legacy["calibration"] = {"category": manifest["category"], "profile_dir": str(root.resolve()),
                                  "memory_scope": "exact_question", "benchmark_questions": [manifest["question"]]}
     else:
         legacy = build_performance_profiles(direct if not direct.get("category") else {})

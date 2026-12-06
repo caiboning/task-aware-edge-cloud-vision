@@ -17,7 +17,7 @@ import subprocess
 import sys
 from urllib.request import Request, urlopen
 
-from toolbar.calibration_categories import LOCAL_CATEGORIES, YOLO_MODELS
+from toolbar.calibration_categories import CROP_CATEGORIES, LOCAL_CATEGORIES, YOLO_MODELS
 from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, accuracy_method_for_task, valid_accuracy_score
 
 ROOT = Path(__file__).resolve().parent
@@ -29,6 +29,7 @@ CATEGORY_QUESTIONS = {
     "listing": "What objects are in the image?",
     "attribute_vlm": "What color is the cloth?",
     "attribute_yolo": "What color is the car?",
+    "text_yolo": "Read the text on the bus.",
     "cloud": "What might happen next in this scene?",
     "text": "Read text",
 }
@@ -39,7 +40,7 @@ LOCAL_TASK_TYPES = {category: spec[0] for category, spec in LOCAL_CATEGORIES.ite
 CATEGORY_ROUTES = {
     "existence": {"DETECTIONS"}, "counting": {"DETECTIONS"},
     "listing": {"DETECTIONS"}, "attribute_vlm": {"FULL_IMAGE"}, "text": {"FULL_IMAGE"},
-    "attribute_yolo": {"CROP", "DETECTIONS", "CLOUD_ANSWER"},
+    **{category: {"CROP", "DETECTIONS", "CLOUD_ANSWER"} for category in CROP_CATEGORIES},
     "cloud": {"CLOUD_ANSWER"},
 }
 EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -50,7 +51,7 @@ WORKER = '''
 import json, sys
 from pathlib import Path
 from toolbar import config
-from toolbar.calibration_categories import YOLO_MODELS
+from toolbar.calibration_categories import CROP_CATEGORIES, YOLO_MODELS
 job = json.loads(sys.argv[1])
 is_yolo = job.get("family") == "yolo"
 if is_yolo:
@@ -73,6 +74,13 @@ if job["kind"] == "resource":
     main()
 else:
     import main
+    if job["kind"] == "fixed":
+        import baseline
+        from functools import partial
+        from toolbar.calibration_references import run_calibration_baseline
+        original_baseline = baseline.run_baseline
+        baseline.run_baseline = partial(run_calibration_baseline, original_baseline,
+                                        reference_retries=job.get("reference_retries", 2))
     main.OUTPUT_DIR = Path(job["output_dir"])
     args = ["--profile-dir", job["profile_dir"], "--image-dir", job["image_dir"],
             "--question", job["question"]]
@@ -85,8 +93,12 @@ else:
                  "--yolo-model" if is_yolo else "--vlm-model", job["model"]]
     else:
         args += ["--strategy", "device-aware", "--mode", "normal",
-                 "--network", "available" if job.get("category") == "attribute_yolo" else "unavailable"]
-    main.main(args)
+                 "--network", "available" if job.get("category") in CROP_CATEGORIES else "unavailable"]
+    try:
+        main.main(args)
+    finally:
+        if job["kind"] == "fixed":
+            baseline.run_baseline = original_baseline
 '''
 
 
@@ -181,8 +193,8 @@ def preflight(args):
     from toolbar.model_profiles import collect_profiles
 
     load_dotenv(ROOT / "models/DEEPSEEK/.env")
-    is_yolo = args.expected_task in YOLO_TASK_TYPES.values() or args.calibration_category == "attribute_yolo"
-    uses_cloud = args.calibration_category == "attribute_yolo"
+    is_yolo = args.expected_task in YOLO_TASK_TYPES.values() or args.calibration_category in CROP_CATEGORIES
+    uses_cloud = args.calibration_category in CROP_CATEGORIES
     models = tuple(YOLO_MODELS) if is_yolo else MODELS
     if not is_yolo:
         config.VLM_COMPARISON_MODELS = MODELS
@@ -263,7 +275,7 @@ def result_file(directory):
 def check_results(records, expected_count, model=None, negative=False, task_type=None, category=None):
     from toolbar.payload_totals import model_key
 
-    is_crop = category == "attribute_yolo"
+    is_crop = category in CROP_CATEGORIES
     is_yolo = task_type in YOLO_TASK_TYPES.values() or is_crop
     route = "CROP" if is_crop else "DETECTIONS" if is_yolo else "FULL_IMAGE"
     candidates = YOLO_MODELS if is_yolo else MODELS
@@ -280,7 +292,7 @@ def check_results(records, expected_count, model=None, negative=False, task_type
         actual_route = record.get("route")
         route_matches = (record.get("requested_route") == "CROP"
                          and actual_route in {"CROP", "DETECTIONS", "CLOUD_ANSWER"}) if is_crop else actual_route == route
-        allowed_tasks = {"ATTRIBUTE"} if is_crop else set(YOLO_TASK_TYPES.values()) if is_yolo else {"TEXT", "ATTRIBUTE"}
+        allowed_tasks = {CROP_CATEGORIES[category]} if is_crop else set(YOLO_TASK_TYPES.values()) if is_yolo else {"TEXT", "ATTRIBUTE"}
         require(record.get("status") == "SUCCESS" and route_matches
                 and actual_task in allowed_tasks
                 and (task_type is None or actual_task == task_type),
@@ -293,7 +305,7 @@ def check_results(records, expected_count, model=None, negative=False, task_type
         cloud_calls = [s for s in answering if s["stage"] == "deepseek_cloud_inference"]
         if is_crop:
             require(len(cloud_calls) == (0 if actual_route == "DETECTIONS" else 1),
-                    "Attribute route has unexpected cloud calls.")
+                    "Crop route has unexpected cloud calls.")
             require(all(s.get("model") for s in cloud_calls), "Missing cloud model identity.")
             answering = [s for s in answering if s["stage"] != "deepseek_cloud_inference"]
         expected_calls = 1 if is_yolo else sum(t.get("vlm_calls", 1) for t in record.get("task_results", [{}]))
@@ -371,7 +383,7 @@ def checked_history(data, device_id, reference_model, models=MODELS, *, question
     from toolbar.device_router import estimate_accuracy
 
     profiles = build_performance_profiles(data, category=category, reference_model=reference_model)
-    is_crop = category == "attribute_yolo"
+    is_crop = category in CROP_CATEGORIES
     is_yolo = task_type in YOLO_TASK_TYPES.values() or is_crop
     backend = "ncnn" if is_yolo else "ollama"
     route_name = "CROP" if is_crop else "DETECTIONS" if is_yolo else "FULL_IMAGE"
@@ -389,7 +401,7 @@ def checked_history(data, device_id, reference_model, models=MODELS, *, question
                   and sorted(p["models"], key=lambda m: m["model_id"]) == sorted(expected_models, key=lambda m: m["model_id"])]
         require(len(memory) == 1 and len(routes) == 1,
                 f"Missing calibration records for {model}. "
-                + ("Attribute calibration needs images with a visible target and a successful crop." if is_crop else ""))
+                + ("Crop calibration needs images with a visible target and a successful crop." if is_crop else ""))
         route = routes[0]
         require(route["end_to_end_latency_ms"]["count"] > 0, f"Missing E2E latency for {model}")
         accuracy, samples = estimate_accuracy(route, reference_model, accuracy_method_for_task(task_type))
@@ -415,6 +427,8 @@ def parse_args(argv=None):
     parser.add_argument("--ollama-models", type=Path,
                         default=Path(os.getenv("OLLAMA_MODELS") or ROOT.parent / "ollama_models"))
     parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--reference-retries", type=int, default=2,
+                        help="Retry failed OCR cloud references 0-3 times without rerunning local inference (default: 2).")
     args = parser.parse_args(argv)
     if args.category == "ocr":
         args.category = "text"
@@ -427,6 +441,8 @@ def parse_args(argv=None):
         parser.error("--question must not be empty")
     if args.repetitions < 3:
         parser.error("--repetitions must be at least 3")
+    if not 0 <= args.reference_retries <= 3:
+        parser.error("--reference-retries must be between 0 and 3")
     for name in ("cal_dir", "eval_dir", "profile_dir", "ollama_models"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
     return args
@@ -444,7 +460,7 @@ def category_result_summary(records, category, expected_count):
             continue
         successful += 1
         stages = {s.get("stage") for s in record.get("runtime_metrics", [])}
-        required = {"yolo_detection"} if category in {"existence", "counting", "listing", "attribute_yolo"} else ({"smolvlm_inference"} if category in VLM_CATEGORIES else {"deepseek_cloud_inference"})
+        required = {"yolo_detection"} if category in {*YOLO_CATEGORIES, *CROP_CATEGORIES} else ({"smolvlm_inference"} if category in VLM_CATEGORIES else {"deepseek_cloud_inference"})
         if route in CATEGORY_ROUTES[category] and required <= stages:
             matched += 1
         payload = record.get("payload_metrics", {}).get("network_payload_bytes")
@@ -456,18 +472,20 @@ def category_result_summary(records, category, expected_count):
             "payload_samples": len(payloads), "status": "PASS" if matched == len(records) else "FAILED"}
 
 
-def publish_category_history(profile, category, history_dir):
-    """Publish completed calibration only; keep exact-question runtime compatible.
+def publish_category_history(profile, category, history_dir, *, incomplete=False):
+    """Publish calibration, or an explicitly unusable progress snapshot.
 
     Category history is a raw, category-indexed collection of successful runs.
     Recalibrating the same question replaces its contribution, not other questions.
     Device-aware routing reads this file after selecting the local task category.
     """
     manifest = read_json(history_dir / "calibration_manifest.json")
-    require(manifest.get("status") == "COMPLETE", "Cannot publish incomplete calibration")
+    require(incomplete or manifest.get("status") == "COMPLETE", "Cannot publish incomplete calibration")
+    require(not incomplete or manifest.get("status") != "COMPLETE", "Complete calibration is not a progress snapshot")
     task_type, route, _ = LOCAL_CATEGORIES[category]
     models = tuple(YOLO_MODELS) if LOCAL_CATEGORIES[category][2] == "ncnn" else MODELS
-    require(manifest.get("task_type") == task_type, "Wrong calibration task type")
+    require(manifest.get("task_type") == task_type or (incomplete and not manifest.get("task_type")),
+            "Wrong calibration task type")
     question = manifest["question"]
     require(history_dir == question_profile_dir(profile, question), "Question profile mismatch")
     env = manifest["environment"]
@@ -475,10 +493,16 @@ def publish_category_history(profile, category, history_dir):
                      "reference_model": env["reference_model"], "settings": env["settings"],
                      "models": list(models)}
     history = read_json(history_dir / "model_profiles.json")
-    require(all(isinstance(history.get(k), list) and history[k]
+    require(all(isinstance(history.get(k), list) and (incomplete or history[k])
                 for k in ("stage_profiles", "pipeline_runs")), "Missing calibration measurements")
     target = profile / "model_profiles.json"
     previous = read_json(target) if target.exists() else {}
+    if incomplete and previous and previous.get("calibration_status") != "INCOMPLETE":
+        # A failed new attempt must never replace the last usable category history.
+        return target
+    if previous.get("calibration_status") == "INCOMPLETE":
+        # Progress is not calibrated evidence from earlier questions.
+        previous = {}
     if previous and "category" not in previous:
         # Keep the old single-model benchmark, but do not mix it into calibration.
         backup = profile / "legacy_model_profiles.json"
@@ -494,11 +518,30 @@ def publish_category_history(profile, category, history_dir):
     sources[question] = {"history": history, "manifest": manifest,
                          "source_dir": str(history_dir)}
     merged = {"schema_version": 1, "category": category,
+              "calibration_status": "INCOMPLETE" if incomplete else "COMPLETE",
               "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
               "task_type": task_type, "route": route,
               "compatibility": compatibility, "benchmark_questions": sorted(sources),
               "question_calibrations": sources, "models": {},
               "stage_profiles": [], "pipeline_runs": []}
+    if incomplete:
+        progress_path = Path(manifest.get("calibration_session", history_dir / "sessions/calibrate")) / "summary.json"
+        progress = read_json(progress_path) if progress_path.exists() else {}
+        from toolbar.performance_summary import stage_identity
+        statuses = {}
+        for model in models:
+            observed = [r for r in history["pipeline_runs"]
+                        if any(stage_identity(s) == (model, LOCAL_CATEGORIES[category][2])
+                               for s in r.get("stages", []))]
+            status = ("PASS" if model in progress.get("completed", [])
+                      else "NOT_VERIFIED" if observed else "NOT_RUN")
+            statuses[model] = {**manifest.get("model_status", {}).get(model, {"status": status}),
+                               "run_count": len(observed),
+                               "execution_routes": sorted({r["route"] for r in observed if r.get("route")})}
+        merged["calibration_progress"] = {"required_models": list(models),
+                                          "completed_models": progress.get("completed", []),
+                                          "model_status": statuses,
+                                          "error": progress.get("error"), "source_dir": str(history_dir)}
     seen = set()
     for q, source in sorted(sources.items()):
         raw = source["history"]
@@ -563,6 +606,11 @@ def run_categories(args):
                 summary["profile_dir"] = str(profile)
                 summary["question_profile_dir"] = str(history_dir)
                 summary["strategy"] = "device-aware" if args.stage in {"validate", "all"} else "fixed"
+                if code != 0 and args.stage in {"calibrate", "all"}:
+                    manifest_path = history_dir / "calibration_manifest.json"
+                    if manifest_path.exists() and read_json(manifest_path).get("status") != "COMPLETE":
+                        summary["category_history"] = str(publish_category_history(
+                            profile, category, history_dir, incomplete=True))
                 require(code == 0, "Local calibration or validation failed")
                 if args.stage in {"calibrate", "all"}:
                     summary["category_history"] = str(publish_category_history(profile, category, history_dir))
@@ -606,7 +654,7 @@ def run_categories(args):
 
 def run_question(args):
     """Run one question's calibration/validation without reparsing CLI arguments."""
-    is_crop = args.calibration_category == "attribute_yolo"
+    is_crop = args.calibration_category in CROP_CATEGORIES
     is_yolo = args.expected_task in YOLO_TASK_TYPES.values() or is_crop
     models = tuple(YOLO_MODELS) if is_yolo else MODELS
     route_name = "CROP" if is_crop else "DETECTIONS" if is_yolo else "FULL_IMAGE"
@@ -633,6 +681,7 @@ def run_question(args):
             from toolbar import config
 
         base = {"models": models, "family": "yolo" if is_yolo else "vlm",
+                "reference_retries": args.reference_retries,
                 "category": args.calibration_category,
                 "question": args.question, "profile_dir": str(profile_dir)}
         task_type = args.expected_task
@@ -640,43 +689,68 @@ def run_question(args):
             # Reset only this question's history after preflight checks pass.
             write_json(profile_path, {"models": {}, "stage_profiles": [], "pipeline_runs": []})
             manifest = {"datasets": datasets, "environment": environment,
+                        "calibration_session": str(session),
                         "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
                         "question": args.question, "category": args.calibration_category, "status": "IN_PROGRESS"}
             write_json(profile_dir / "calibration_manifest.json", manifest)
+            summary["model_status"] = {m: {"status": "NOT_RUN"} for m in models}
             print(f"Started fresh calibration history: {profile_path}", flush=True)
             for index, model in enumerate(models):
-                label = model if is_yolo else model.split(":")[1]
-                for repetition in range(1, args.repetitions + 1):
+                print(f"Calibrating model {index + 1}/{len(models)}: {model}", flush=True)
+                summary["model_status"][model] = {"status": "RUNNING"}
+                try:
+                    label = model if is_yolo else model.split(":")[1]
+                    for repetition in range(1, args.repetitions + 1):
+                        if not is_yolo:
+                            unload_candidates(config.OLLAMA_HOST)
+                        run_worker({**base, "kind": "resource", "model": model,
+                                    "image": datasets["calibration"][0]["path"]},
+                                   session / f"{label}_resource_{repetition}.log")
+                        check_resource(read_json(profile_path), model, device_id, repetition, args.question)
                     if not is_yolo:
                         unload_candidates(config.OLLAMA_HOST)
-                    run_worker({**base, "kind": "resource", "model": model,
-                                "image": datasets["calibration"][0]["path"]},
-                               session / f"{label}_resource_{repetition}.log")
-                    check_resource(read_json(profile_path), model, device_id, repetition, args.question)
-                if not is_yolo:
-                    unload_candidates(config.OLLAMA_HOST)
-                output = session / f"{label}_benchmark"
-                run_worker({**base, "kind": "fixed", "model": model,
-                            "image_dir": str(args.cal_dir), "output_dir": str(output)},
-                           session / f"{label}_benchmark.log")
-                results = read_json(result_file(output))
-                task_type = check_results(results, len(datasets["calibration"]), model=model, task_type=task_type,
-                                          category=args.calibration_category)
-                history = read_json(profile_path)
-                associated = {r.get("run_id"): r for r in history.get("pipeline_runs", [])}
-                for result in results:
-                    record = associated.get(result.get("run_id"), {})
-                    evaluation = record.get("evaluation", {})
-                    require(evaluation.get("quality_profile_eligible") is True
-                            and evaluation.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
-                            and evaluation.get("evaluation_valid") is True
-                            and valid_accuracy_score(evaluation.get("accuracy_score"))
-                            and evaluation.get("reference_status") == "SUCCESS"
-                            and evaluation.get("reference_models") == [environment["reference_model"]],
-                            "Benchmark association/quality evaluation failed; inspect benchmark logs.")
-                checked_history(history, device_id, environment["reference_model"], models[:index + 1],
-                                question=args.question, task_type=task_type, category=args.calibration_category)
-                summary["completed"].append(model)
+                    output = session / f"{label}_benchmark"
+                    run_worker({**base, "kind": "fixed", "model": model,
+                                "image_dir": str(args.cal_dir), "output_dir": str(output)},
+                               session / f"{label}_benchmark.log")
+                    results_path = result_file(output)
+                    results = read_json(results_path)
+                    task_type = check_results(results, len(datasets["calibration"]), model=model, task_type=task_type,
+                                              category=args.calibration_category)
+                    history = read_json(profile_path)
+                    associated = {r.get("run_id"): r for r in history.get("pipeline_runs", [])}
+                    baseline_path = results_path.with_name("baseline_results.json")
+                    references = {(r.get("image"), r.get("question")): r
+                                  for r in read_json(baseline_path)} if baseline_path.exists() else {}
+                    for result in results:
+                        record = associated.get(result.get("run_id"), {})
+                        evaluation = record.get("evaluation", {})
+                        require(evaluation.get("quality_profile_eligible") is True
+                                and evaluation.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
+                                and evaluation.get("evaluation_valid") is True
+                                and valid_accuracy_score(evaluation.get("accuracy_score"))
+                                and evaluation.get("reference_status") == "SUCCESS"
+                                and evaluation.get("reference_models") == [environment["reference_model"]],
+                                f"Benchmark association/quality evaluation failed for {result.get('image')}: "
+                                + (references.get((result.get("image"), result.get("question")), {}).get("error_message")
+                                   or "Missing or invalid paired task accuracy; inspect benchmark logs."))
+                    checked_history(history, device_id, environment["reference_model"], (model,),
+                                    question=args.question, task_type=task_type, category=args.calibration_category)
+                    summary["completed"].append(model)
+                    summary["model_status"][model] = {"status": "PASS"}
+                except Exception as error:
+                    summary["model_status"][model] = {"status": "FAILED", "error": str(error)}
+                    print(f"FAILED: {model}: {error}; continuing with remaining models.", file=sys.stderr)
+                finally:
+                    manifest.update(task_type=task_type, model_status=summary["model_status"])
+                    write_json(profile_dir / "calibration_manifest.json", manifest)
+                    write_json(session / "summary.json", summary)
+            failures = {model: result["error"] for model, result in summary["model_status"].items()
+                        if result["status"] == "FAILED"}
+            if failures:
+                manifest.update(status="FAILED")
+                write_json(profile_dir / "calibration_manifest.json", manifest)
+                raise RuntimeError("Calibration incomplete: " + "; ".join(f"{m}: {e}" for m, e in failures.items()))
             manifest.update(status="COMPLETE", task_type=task_type)
             write_json(profile_dir / "calibration_manifest.json", manifest)
 

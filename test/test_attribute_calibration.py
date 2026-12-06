@@ -18,8 +18,8 @@ from toolbar.performance_summary import build_performance_profiles
 from test.test_yolo_calibration import resource_records, result
 
 
-def crop_result(model, route):
-    record = result(model, "ATTRIBUTE")
+def crop_result(model, route, task_type="ATTRIBUTE"):
+    record = result(model, task_type)
     record.update(route=route, requested_route="CROP")
     record["device_selection"]["selected_candidate"].update(route="CROP", models=[
         {"model_id": model, "inference_backend": "ncnn"},
@@ -31,6 +31,15 @@ def crop_result(model, route):
 
 
 class AttributeCalibrationTests(unittest.TestCase):
+    category = "attribute_yolo"
+    task_type = "ATTRIBUTE"
+    semantic_type = "attribute"
+    attribute = "color"
+    question = "What color is the bus?"
+    method = "exact_agreement"
+    scores = dict.fromkeys(YOLO_MODELS, 1.0)
+    selected_model = "YOLO11n"
+
     def test_all_three_detectors_publish_complete_procedure_and_route(self):
         environment = {"device": {"device_id": "jetson"}, "reference_model": DEEPSEEK_MODEL,
                        "settings": {"YOLO_CONF": 0.25}}
@@ -39,8 +48,11 @@ class AttributeCalibrationTests(unittest.TestCase):
                 patch.object(validation, "check_datasets", return_value={
                     "calibration": [{"path": "one.png"}] * 3, "evaluation": [{"path": "two.png"}] * 3}), \
                 patch.object(validation, "unload_candidates") as unload, contextlib.redirect_stdout(io.StringIO()):
-            root = Path(directory) / "categories/attribute_yolo"
+            root = Path(directory) / "categories" / self.category
             root.mkdir(parents=True)
+            unrelated = Path(directory) / "categories/text/model_profiles.json"
+            unrelated.parent.mkdir(parents=True, exist_ok=True)
+            unrelated.write_text('{"keep": true}')
             old = '{"pipeline_runs": [{"legacy": true}]}'
             (root / "model_profiles.json").write_text(old)
             jobs = []
@@ -48,7 +60,7 @@ class AttributeCalibrationTests(unittest.TestCase):
             def worker(job, log):
                 jobs.append(job)
                 self.assertEqual(job["family"], "yolo")
-                self.assertEqual(job["category"], "attribute_yolo")
+                self.assertEqual(job["category"], self.category)
                 path = Path(job["profile_dir"]) / "model_profiles.json"
                 history = validation.read_json(path)
                 if job["kind"] == "resource":
@@ -58,15 +70,15 @@ class AttributeCalibrationTests(unittest.TestCase):
                 output = Path(job["output_dir"])
                 output.mkdir(parents=True)
                 model = job.get("model", "YOLO11n")
-                records = [crop_result(model, route) for route in ("DETECTIONS", "CROP", "CLOUD_ANSWER")]
+                records = [crop_result(model, route, self.task_type) for route in ("DETECTIONS", "CROP", "CLOUD_ANSWER")]
                 if job["kind"] == "fixed":
                     for index, record in enumerate(records):
                         record["run_id"] = f"{len(jobs)}-{index}"
                         history["pipeline_runs"].append({
-                            **record, "device_id": "jetson", "task_types": ["ATTRIBUTE"], "classification_reused": False,
+                            **record, "device_id": "jetson", "task_types": [self.task_type], "classification_reused": False,
                             "stages": record["runtime_metrics"], "summary": {"total_latency_ms": 10 + index},
-                            "evaluation": {"accuracy_schema_version": 2, "accuracy_score": 1.0, "evaluation_valid": True,
-                                           "accuracy_scoring_method": "exact_agreement",
+                            "evaluation": {"accuracy_schema_version": 2, "accuracy_score": self.scores[model], "evaluation_valid": True,
+                                           "accuracy_scoring_method": self.method,
                                            "quality_profile_eligible": True, "reference_status": "SUCCESS",
                                            "reference_models": [DEEPSEEK_MODEL], "metric": "cloud_agreement",
                                            "agreement": 1}})
@@ -79,21 +91,27 @@ class AttributeCalibrationTests(unittest.TestCase):
                 validation.write_json(output / "results.json", records)
 
             with patch.object(validation, "run_worker", side_effect=worker):
-                self.assertEqual(validation.main(["--category", "attribute_yolo", "--stage", "all",
+                self.assertEqual(validation.main(["--category", self.category, "--stage", "calibrate",
                                                   "--profile-dir", directory]), 0)
+                published = (root / "model_profiles.json").read_bytes()
+                self.assertEqual(validation.main(["--category", self.category, "--stage", "validate",
+                                                  "--profile-dir", directory]), 0)
+                self.assertEqual((root / "model_profiles.json").read_bytes(), published)
+            self.assertEqual(unrelated.read_text(), '{"keep": true}')
             unload.assert_not_called()
             self.assertEqual([j["model"] for j in jobs if j["kind"] == "fixed"], list(YOLO_MODELS))
             self.assertEqual((root / "legacy_model_profiles.json").read_text(), old)
             legacy, categories = load_calibration_profiles(directory)
-            profile = categories["attribute_yolo"]
+            profile = categories[self.category]
             self.assertEqual(len(profile["routes"]), 3)
             for route in profile["routes"]:
                 self.assertEqual(route["route"], "CROP")
                 self.assertEqual(route["run_count"], 3)
                 self.assertEqual(route["execution_route_counts"], {"DETECTIONS": 1, "CROP": 1, "CLOUD_ANSWER": 1})
+                self.assertEqual(route["accuracy"][0]["accuracy_scoring_method"], self.method)
             raw = validation.read_json(root / "model_profiles.json")
             self.assertEqual({r["route"] for r in raw["pipeline_runs"]}, {"CROP", "DETECTIONS", "CLOUD_ANSWER"})
-            question_root = validation.question_profile_dir(root, validation.CATEGORY_QUESTIONS["attribute_yolo"])
+            question_root = validation.question_profile_dir(root, validation.CATEGORY_QUESTIONS[self.category])
             direct, _ = load_calibration_profiles(question_root)
             self.assertEqual(len(direct["routes"]), 3)
             self.assertEqual(direct["calibration"]["memory_scope"], "exact_question")
@@ -102,34 +120,35 @@ class AttributeCalibrationTests(unittest.TestCase):
 
             models = {m: {"model_id": m, "model_type": "detector", "inference_backend": "ncnn",
                           "execution_location": "edge", "local_files_available": True,
-                          "supported_task_types": [], "localization_task_types": ["ATTRIBUTE"]} for m in YOLO_MODELS}
+                          "supported_task_types": [], "localization_task_types": [self.task_type]} for m in YOLO_MODELS}
             models[DEEPSEEK_MODEL] = {"model_id": DEEPSEEK_MODEL, "model_type": "cloud",
                                       "execution_location": "cloud", "inference_backend": "http_api",
-                                      "supported_task_types": ["ATTRIBUTE"]}
+                                      "supported_task_types": [self.task_type]}
             device = {"device_id": "jetson", "shared_memory": True, "network": {},
                       "constraints": {"memory_budget_bytes": 1000, "cloud_allowed": True},
                       "backend_dependencies": {"ncnn": {"ncnn": True}, "http_api": {"openai": True}}}
             context = {"model_profiles": models, "performance_profiles": legacy,
                        "category_profiles": categories, "network_available": True}
-            task = {"tasks": [{"task_type": "attribute", "target": "bus", "attribute": "color"}]}
+            task = {"tasks": [{"task_type": self.semantic_type, "target": "bus", "attribute": self.attribute}]}
             with patch("toolbar.device_profiles.collect_device_profile", side_effect=lambda: copy.deepcopy(device)), \
                     patch("toolbar.profiler.save_stage_profile"), patch("toolbar.router.save_stage_profile"):
-                _, selection, vlm, yolo, _ = plan_routes(task, "What color is the bus?", context, None)
+                _, selection, vlm, yolo, _ = plan_routes(task, self.question, context, None)
                 self.assertIsNone(vlm)
-                self.assertEqual(yolo.name, YOLO_MODELS["YOLO11n"])
-                self.assertEqual(selection["calibration"]["category"], "attribute_yolo")
+                self.assertEqual(yolo.name, YOLO_MODELS[self.selected_model])
+                self.assertEqual(selection["calibration"]["category"], self.category)
                 self.assertIn("CLOUD_ANSWER", selection["selected_candidate"]["calibrated_execution_routes"])
                 with self.assertRaisesRegex(RuntimeError, "NO_FEASIBLE_ROUTE"):
-                    plan_routes(task, "What color is the bus?", {**context, "network_available": False}, None)
+                    plan_routes(task, self.question, {**context, "network_available": False}, None)
 
     def test_fallback_requires_evidence_for_selected_detector(self):
         decision = {"route": "CROP", "requested_route": "CROP", "target_class": "car",
-                    "task_type": "ATTRIBUTE", "semantic_type": "attribute", "target": "car", "attribute": "color"}
-        selection = {"calibration": {"category": "attribute_yolo"}, "selected_candidate": {
+                    "task_type": self.task_type, "semantic_type": self.semantic_type, "target": "car", "attribute": self.attribute}
+        selection = {"calibration": {"category": self.category}, "selected_candidate": {
             "models": [{"model_id": "YOLO11n", "inference_backend": "ncnn"},
                        {"model_id": DEEPSEEK_MODEL, "inference_backend": "http_api"}]}}
         with patch("pipeline_utils.task_execution.ask_deepseek", return_value=("red", 0.1, 100)) as cloud:
-            args = ([decision], "What color is the car?", Image.new("RGB", (4, 4)),
+            question = "Read the text on the car." if self.task_type == "TEXT" else "What color is the car?"
+            args = ([decision], question, Image.new("RGB", (4, 4)),
                     [{"class": "car"}], {}, {}, Path("one.jpg"), {}, selection, None)
             with self.assertRaisesRegex(RuntimeError, "unverified route change"):
                 execute_tasks(*args)
@@ -141,12 +160,12 @@ class AttributeCalibrationTests(unittest.TestCase):
 
     def test_result_checks_reject_missing_or_wrong_cloud_evidence(self):
         for route in ("CROP", "DETECTIONS", "CLOUD_ANSWER"):
-            record = crop_result("YOLO11n", route)
-            validation.check_results([record], 1, task_type="ATTRIBUTE", category="attribute_yolo")
-        bad = crop_result("YOLO11n", "CROP")
+            record = crop_result("YOLO11n", route, self.task_type)
+            validation.check_results([record], 1, task_type=self.task_type, category=self.category)
+        bad = crop_result("YOLO11n", "CROP", self.task_type)
         bad["runtime_metrics"][-1]["model"] = "other-cloud"
         with self.assertRaises(RuntimeError):
-            validation.check_results([bad], 1, task_type="ATTRIBUTE", category="attribute_yolo")
+            validation.check_results([bad], 1, task_type=self.task_type, category=self.category)
 
 
 if __name__ == "__main__":
