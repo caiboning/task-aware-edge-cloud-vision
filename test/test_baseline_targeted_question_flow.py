@@ -9,6 +9,14 @@ from toolbar import config
 
 
 class BaselineTargetedQuestionFlowTests(unittest.TestCase):
+    def test_listing_reference_uses_coco_classes(self):
+        question = "What objects are in the image?"
+        prompt = baseline._listing_reference_question(question, None)
+        self.assertIn("JSON array", prompt)
+        self.assertIn("Return []", prompt)
+        self.assertIn("toothbrush", prompt)
+        self.assertEqual(baseline._listing_reference_question("Read text", None), "Read text")
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)

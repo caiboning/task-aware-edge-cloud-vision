@@ -149,6 +149,24 @@ def normalize_list(answer):
     if not text:
         return None
 
+    # Structured cloud LIST answers distinguish an empty set from parse failure.
+    structured = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
+    if structured.startswith("["):
+        try:
+            values = json.loads(structured)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(values, list) or any(
+            not isinstance(value, str) or value not in COCO_CLASSES
+            for value in values
+        ):
+            return None
+        return set(values)
+
+    if re.fullmatch(r"(?:no (?:supported |coco )?objects(?: (?:are |were )?"
+                    r"(?:visible|detected|found|present))?|none|nothing)\.?", text):
+        return set()
+
     if re.fullmatch(r"yolo did not detect any supported objects\.?", text):
         return set()
 

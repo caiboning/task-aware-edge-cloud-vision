@@ -8,7 +8,7 @@ from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, accuracy_method_for_task
 from toolbar.calibration_categories import LOCAL_CATEGORIES, YOLO_MODELS
 from toolbar.calibration_quality import (
     read_json, atomic_json, backup_files, unique_index, rescore_records,
-    coverage_report, shared_references,
+    coverage_report, shared_references, reference_context,
 )
 
 
@@ -69,7 +69,20 @@ def publish_existing(args, validator):
         shared_path = calibrated / "shared_references.json"
         bank = None
         if share:
-            bank = shared_references(batches, manifest, read_json(shared_path) if shared_path.exists() else None)
+            existing = read_json(shared_path) if shared_path.exists() else None
+            if existing is not None:
+                previous_context = existing.get("context", {})
+                current_context = reference_context(manifest)
+
+                # Rebuild references when only the calibration dataset changes.
+                if (
+                    previous_context.get("dataset") != current_context["dataset"]
+                    and {k: v for k, v in previous_context.items() if k != "dataset"}
+                    == {k: v for k, v in current_context.items() if k != "dataset"}
+                ):
+                    existing = None
+
+            bank = shared_references(batches, manifest, existing)
             if args.retry_invalid_references:
                 from toolbar.calibration_references import retry_saved_references
                 primary = next(iter(batches.values()))

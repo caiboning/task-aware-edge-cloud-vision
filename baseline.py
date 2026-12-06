@@ -9,7 +9,7 @@ from models.DEEPSEEK.deepseek import DEEPSEEK_MODEL, ask_deepseek
 from toolbar import config
 from toolbar.logger import get_logger
 from toolbar.profiler import collect_stage_profiles, cloud_body_sizes
-from toolbar.router import asks_for_ocr, parse_presence_answer
+from toolbar.router import COCO_CLASSES, asks_for_ocr, parse_presence_answer
 from models.OCR.text_quality import filter_ocr_answer
 
 
@@ -55,6 +55,23 @@ def find_images():
         if path.is_file()
         and path.suffix.lower() in config.IMAGE_EXTENSIONS
     )
+
+
+def _listing_reference_question(question, pipeline_result):
+    """Use the same supported class universe as the local LIST route."""
+    tasks = (pipeline_result or {}).get("task_results") or []
+    is_listing = (
+        question.strip().lower().rstrip("?.") == "what objects are in the image"
+        or (len(tasks) == 1 and str(tasks[0].get("semantic_type")
+            or tasks[0].get("task_type") or "").lower() in {"list", "listing"})
+    )
+    if not is_listing:
+        return question
+    return (question + "\n\nList only visible objects from these COCO classes: "
+            + ", ".join(COCO_CLASSES)
+            + '. Return only a JSON array of exact class names, without counts or '
+              'explanations. Return [] if no supported objects are visible. '
+              'If the image cannot be assessed, return null, not [].')
 
 
 def _targeted_question_target(question, pipeline_result):
@@ -293,7 +310,7 @@ def run_baseline(
                             f"visible; {targeted_task_kind.upper()} was skipped."
                         )
                 else:
-                    cloud_question = question
+                    cloud_question = _listing_reference_question(question, pipeline_result)
                     if asks_for_ocr(question):
                         cloud_question += "\n\n" + config.OCR_PROMPT
 

@@ -111,10 +111,17 @@ def reference_context(manifest):
     # Recorded pixel hashes bind reference reuse to the actual calibration images.
     if any(not r.get("pixel_sha256") for r in dataset):
         raise ValueError("Image hashes are required to share cloud references")
-    return {"question": manifest["question"], "reference_model": env["reference_model"],
-            "settings": env["settings"], "dataset": sorted(
-                [str(Path(r["path"]).resolve()), r["pixel_sha256"] for r in dataset)}
-
+    return {
+        "question": manifest["question"],
+        "reference_model": env["reference_model"],
+        "settings": env["settings"],
+        "dataset": sorted(
+            [
+                [str(Path(r["path"]).resolve()), r["pixel_sha256"]]
+                for r in dataset
+            ]
+        ),
+    }
 
 def reference_valid(reference, run, model):
     """Test reference parsing independently of the detector's prediction/score."""

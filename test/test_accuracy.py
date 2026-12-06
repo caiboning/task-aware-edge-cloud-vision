@@ -24,6 +24,21 @@ class ListingPluralTests(unittest.TestCase):
         reference = {"status": "SUCCESS", "answer": "Two giraffes, trees and foliage."}
         self.assertEqual(evaluate_answer(pipeline, reference), (1.0, {"giraffe"}, {"giraffe"}))
 
+    def test_structured_listing_empty_and_invalid(self):
+        self.assertEqual(normalize_list("[]"), set())
+        self.assertEqual(normalize_list('```json\n["dog", "dog", "cat"]\n```'), {"dog", "cat"})
+        self.assertEqual(normalize_list("No supported objects are visible."), set())
+        for answer in ('null', '["tree"]', '["dog", null]', '["dog"', ''):
+            self.assertIsNone(normalize_list(answer))
+
+    def test_empty_listing_is_a_valid_score(self):
+        pipeline = {"status": "SUCCESS", "task_type": "LIST",
+                    "task_results": [{"semantic_type": "listing",
+                                      "answer": "YOLO did not detect any supported objects."}]}
+        for answer, expected in [('[]', 1.0), ('["dog"]', 0.0), ('null', None)]:
+            reference = {"status": "SUCCESS", "answer": answer}
+            self.assertEqual(evaluate_answer(pipeline, reference)[0], expected)
+
     def test_regular_compound_and_irregular_plurals(self):
         self.assertEqual(normalize_list("giraffes, benches, wine glasses, teddy bears, mice, knives"),
                          {"giraffe", "bench", "wine glass", "teddy bear", "mouse", "knife"})
