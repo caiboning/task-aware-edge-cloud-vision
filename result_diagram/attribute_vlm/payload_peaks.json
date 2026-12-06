@@ -1,0 +1,47 @@
+{
+  "category": "attribute_vlm",
+  "unit": "bytes",
+  "definition": "Independent maxima of observed per-run payloads; not peak RAM",
+  "models": [
+    {
+      "model": "qwen3-vl:2b-instruct",
+      "route": "ALL_ROUTES",
+      "peak_static_payload_bytes": 2400242263,
+      "static_payload_bytes_samples": 128,
+      "peak_runtime_payload_bytes": 461043,
+      "runtime_payload_bytes_samples": 128,
+      "peak_network_payload_bytes": 0,
+      "network_payload_bytes_samples": 128
+    },
+    {
+      "model": "qwen3-vl:4b-instruct",
+      "route": "ALL_ROUTES",
+      "peak_static_payload_bytes": 3806899383,
+      "static_payload_bytes_samples": 128,
+      "peak_runtime_payload_bytes": 461044,
+      "runtime_payload_bytes_samples": 128,
+      "peak_network_payload_bytes": 0,
+      "network_payload_bytes_samples": 128
+    },
+    {
+      "model": "qwen3-vl:8b-instruct",
+      "route": "ALL_ROUTES",
+      "peak_static_payload_bytes": 6660645529,
+      "static_payload_bytes_samples": 128,
+      "peak_runtime_payload_bytes": 461044,
+      "runtime_payload_bytes_samples": 128,
+      "peak_network_payload_bytes": 0,
+      "network_payload_bytes_samples": 128
+    },
+    {
+      "model": "qwen3-vl:32b-instruct",
+      "route": "ALL_ROUTES",
+      "peak_static_payload_bytes": 21379959822,
+      "static_payload_bytes_samples": 128,
+      "peak_runtime_payload_bytes": 461052,
+      "runtime_payload_bytes_samples": 128,
+      "peak_network_payload_bytes": 0,
+      "network_payload_bytes_samples": 128
+    }
+  ]
+}

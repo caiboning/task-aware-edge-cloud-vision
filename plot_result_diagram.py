@@ -121,11 +121,27 @@ def summarize(runs, reference):
     parts = ({k: mean(p[k] for p in breakdowns) for k in PARTS}
              if full and all(p is not None for p in breakdowns) else None)
     scores = [s for r in runs if (s := valid_score(r, reference)) is not None]
-    return {'runs': len(runs), 'images': len({r.get('image') for r in runs if r.get('image')}),
+    # Plotting convention only: successful cloud-assisted requests use 100%.
+    def cloud_success(r):
+        return r.get('status') == 'SUCCESS' and any(
+            st.get('stage') == 'deepseek_cloud_inference' for st in r.get('stages', []))
+    display_scores = [score for r in runs
+                      if (score := (1.0 if cloud_success(r) else valid_score(r, reference))) is not None]
+    payload_fields = ('static_payload_bytes', 'runtime_payload_bytes', 'network_payload_bytes')
+    payload_peaks = {}
+    for field in payload_fields:
+        observed = [r['payload_metrics'][field] for r in full
+                    if isinstance(r.get('payload_metrics'), dict)
+                    and number(r['payload_metrics'].get(field))]
+        payload_peaks['peak_' + field] = max(observed) if observed else None
+        payload_peaks[field + '_samples'] = len(observed)
+    return {**payload_peaks, 'runs': len(runs), 'images': len({r.get('image') for r in runs if r.get('image')}),
             'route_counts': json.dumps(dict(sorted(Counter(r.get('route', 'UNKNOWN') for r in runs).items()))),
             'latency_n': len(totals), 'mean_ms': mean(totals) if totals else None,
             'p95_ms': p95(totals), 'parts': parts, 'accuracy_n': len(scores),
-            'accuracy': mean(scores) if scores else None, 'coverage': len(scores)/len(runs)}
+            'accuracy': mean(scores) if scores else None, 'coverage': len(scores)/len(runs),
+            'display_accuracy': mean(display_scores) if display_scores else None,
+            'display_accuracy_n': len(display_scores), 'cloud_assumed_n': sum(cloud_success(r) for r in runs)}
 
 
 def memory_observation(records):
@@ -246,10 +262,6 @@ def chart_set(plt, directory, category, question, device, stats, memory, referen
     fig.savefig(directory / 'end_to_end_latency.png', dpi=200, bbox_inches='tight')
     plt.close(fig)
 
-    # One grouped bar chart with shared model positions and two Y axes.
-    # Only cold resource maxima are plotted, consistently across YOLO and VLM.
-    # A route with exactly one measured local model can use its resource peak;
-    # do not sum independent resource peaks for a multi-model pipeline.
     local_names = []
     for name, _ in stats:
         for m in name.split(' + '):
@@ -259,51 +271,83 @@ def chart_set(plt, directory, category, question, device, stats, memory, referen
         if m not in local_names:
             local_names.append(m)
 
-    peaks = []
-    for name, _ in stats:
-        local = [m for m in name.split(' + ') if m in local_models or m in memory]
-        observations = memory.get(local[0], {}).get('cold', []) if len(local) == 1 else []
-        peaks.append(max(observations) if observations else None)
-
-    fig, mem_ax = plt.subplots(figsize=(max(7.2, len(xs)*1.65 + 1.8), 4.9))
-    acc_ax = mem_ax.twinx()
-    width = .34
-    memory_color, accuracy_color = '#4777b2', '#319e89'
-    mem_ax.bar([i-width/2 for i,p in enumerate(peaks) if p is not None],
-               [p for p in peaks if p is not None], width=width,
-               color=memory_color, label='Peak Memory')
-    acc_ax.bar([i+width/2 for i,v in enumerate(values) if v['accuracy'] is not None],
-               [100*v['accuracy'] for v in values if v['accuracy'] is not None],
-               width=width, color=accuracy_color, label='Accuracy')
-    # Missing measurements are not zero-valued bars.
-    for i, (peak, v) in enumerate(zip(peaks, values)):
-        if peak is None:
-            mem_ax.annotate('N/A', (i-width/2, 0), xytext=(0, 4),
-                            textcoords='offset points', ha='center', fontsize=8)
-        if v['accuracy'] is None:
-            acc_ax.annotate('N/A', (i+width/2, 0), xytext=(0, 4),
-                            textcoords='offset points', ha='center', fontsize=8)
-    mem_ax.set_xticks(xs, labels)
-    mem_ax.set_xlim(-.65, len(xs)-.35)
-    mem_ax.set_ylabel('Peak Memory (MiB)', color=memory_color)
-    mem_ax.tick_params(axis='y', labelcolor=memory_color)
-    mem_ax.set_ylim(0, max([p for p in peaks if p is not None] + [1])*1.18)
-    acc_ax.set_ylabel('Accuracy (%)', color=accuracy_color)
-    acc_ax.tick_params(axis='y', labelcolor=accuracy_color)
-    acc_ax.spines['right'].set_visible(True)
-    acc_ax.set_ylim(0,100)
-    acc_ax.set_yticks(range(0,101,20))
+    # Independent observed payload maxima, not simultaneous RAM allocations.
+    fields = ('peak_static_payload_bytes', 'peak_runtime_payload_bytes', 'peak_network_payload_bytes')
+    names = ('Peak Static', 'Peak Runtime', 'Peak Network')
+    colors = ('#4777b2', '#e39a38', '#9970ab')
+    fig, mem_ax = plt.subplots(figsize=(12, max(4.0, len(xs)*1.4+2.2)))
+    fig.subplots_adjust(left=.23, right=.76, top=.80, bottom=.20)
+    acc_ax = mem_ax.twiny()
+    width = .32
+    positions = [i-width/2 for i in xs]
+    left = [0.0]*len(xs)
+    totals = [sum(v[f]/1024**2 for f in fields if v[f] is not None) for v in values]
+    axis_max = max(totals+[1])*1.04
+    small = [[] for _ in xs]
+    for field, name, color in zip(fields, names, colors):
+        widths = [v[field]/1024**2 if v[field] is not None else 0.0 for v in values]
+        mem_ax.barh(positions, widths, left=left, height=width, color=color, label=name)
+        for i,w in enumerate(widths):
+            if totals[i] <= 0 or any(values[i][f] is None for f in fields):
+                continue
+            pct = 100*w/totals[i]
+            label = '<0.1%' if 0 < pct < .05 else f'{pct:.1f}%'
+            if w >= .065*axis_max:
+                acc_ax.text(left[i]+w/2, positions[i], label, transform=mem_ax.transData,
+                            zorder=20, ha='center', va='center',
+                            color='white' if name != 'Peak Runtime' else '#20252b', fontsize=9)
+            else:
+                small[i].append(f'{name.removeprefix("Peak ")} {label}')
+        left = [l+w for l,w in zip(left,widths)]
+    accuracy_color = '#319e55'
+    acc_ax.barh([i+width/2 for i,v in enumerate(values) if v['display_accuracy'] is not None],
+                [100*v['display_accuracy'] for v in values if v['display_accuracy'] is not None],
+                height=width,color=accuracy_color,label='Accuracy',zorder=2)
+    for i,v in enumerate(values):
+        note = ('Partial / N/A' if any(v[f] is not None for f in fields) else 'N/A') if any(v[f] is None for f in fields) else '\n'.join(small[i])
+        if note:
+            acc_ax.text(1.025, positions[i], note, transform=acc_ax.get_yaxis_transform(),
+                        ha='left', va='center', fontsize=8, zorder=25, clip_on=False)
+        if v['display_accuracy'] is None:
+            acc_ax.text(1,i+width/2,'N/A',ha='left',va='center',fontsize=8,zorder=25)
+    mem_ax.set_yticks(xs, labels)
+    mem_ax.set_ylim(len(xs)-.48,-.52)
+    mem_ax.set_xlabel('Payload peaks (MiB)')
+    mem_ax.set_xlim(0,axis_max)
+    mem_ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+    acc_ax.set_xlabel('Accuracy (%)',color=accuracy_color)
+    acc_ax.tick_params(axis='x',labelcolor=accuracy_color)
+    acc_ax.set_xlim(0,100)
+    acc_ax.set_xticks(range(0,101,20))
+    # Payload scale on top, accuracy scale on bottom; retain both axis lines.
+    mem_ax.xaxis.tick_top()
+    mem_ax.xaxis.set_label_position('top')
+    mem_ax.tick_params(axis='x', top=True, labeltop=True, bottom=False, labelbottom=False)
+    acc_ax.xaxis.tick_bottom()
+    acc_ax.xaxis.set_label_position('bottom')
+    acc_ax.tick_params(axis='x', top=False, labeltop=False, bottom=True, labelbottom=True)
+    mem_ax.spines['top'].set_visible(True)
+    mem_ax.spines['bottom'].set_visible(False)
+    acc_ax.spines['top'].set_visible(False)
+    acc_ax.spines['bottom'].set_visible(True)
+    acc_ax.spines['bottom'].set_color(accuracy_color)
     mem_ax.set_axisbelow(True)
-    mem_ax.grid(axis='y', alpha=.18)
+    mem_ax.grid(axis='x',alpha=.18)
     handles, legend_labels = mem_ax.get_legend_handles_labels()
-    h, l = acc_ax.get_legend_handles_labels()
-    mem_ax.legend(handles+h, legend_labels+l, loc='lower center',
-                  bbox_to_anchor=(.5, 1.02), ncol=2, frameon=False)
-    fig.suptitle(category_title, fontsize=14, fontweight='bold')
-    save_chart(plt, fig, directory, 'memory_accuracy')
+    h,l = acc_ax.get_legend_handles_labels()
+    fig.legend(handles+h,legend_labels+l,loc='lower center',bbox_to_anchor=(.5,.025),ncol=4,frameon=False)
+    fig.suptitle(category_title,fontsize=14,fontweight='bold',y=.98)
+    fig.savefig(directory/'memory_accuracy.png',dpi=200,bbox_inches='tight')
+    plt.close(fig)
+    # Export derived peaks without modifying original calibration history.
+    (directory/'payload_peaks.json').write_text(json.dumps({
+        'category': category, 'unit': 'bytes',
+        'definition': 'Independent maxima of observed per-run payloads; not peak RAM',
+        'models': [{'model': model, 'route': route, **{k:v[k] for k in v if k.startswith('peak_') or k.endswith('_payload_bytes_samples')}} for (model,route),v in stats.items()]
+    },indent=2),encoding='utf-8')
 
     with (directory/'summary.csv').open('w',newline='',encoding='utf-8') as f:
-        fields=['model_path','route','route_counts','images','runs','latency_n','mean_ms','p95_ms','accuracy_n','accuracy','coverage']+list(PARTS)
+        fields=['model_path','route','route_counts','images','runs','latency_n','mean_ms','p95_ms','accuracy_n','accuracy','coverage','display_accuracy','display_accuracy_n','cloud_assumed_n']+list(PARTS)+list(fields)+[f.replace('peak_','')+'_samples' for f in fields]
         writer=csv.DictWriter(f,fieldnames=fields);writer.writeheader()
         for (model,route),v in stats.items():
             writer.writerow({'model_path':model,'route':route,**{k:x for k,x in v.items() if k!='parts'},**(v['parts'] or {})})

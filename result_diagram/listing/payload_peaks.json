@@ -1,0 +1,37 @@
+{
+  "category": "listing",
+  "unit": "bytes",
+  "definition": "Independent maxima of observed per-run payloads; not peak RAM",
+  "models": [
+    {
+      "model": "YOLO11n",
+      "route": "ALL_ROUTES",
+      "peak_static_payload_bytes": 480261688,
+      "static_payload_bytes_samples": 128,
+      "peak_runtime_payload_bytes": 8967758,
+      "runtime_payload_bytes_samples": 128,
+      "peak_network_payload_bytes": 0,
+      "network_payload_bytes_samples": 128
+    },
+    {
+      "model": "YOLO11s",
+      "route": "ALL_ROUTES",
+      "peak_static_payload_bytes": 507571829,
+      "static_payload_bytes_samples": 128,
+      "peak_runtime_payload_bytes": 8967756,
+      "runtime_payload_bytes_samples": 128,
+      "peak_network_payload_bytes": 0,
+      "network_payload_bytes_samples": 128
+    },
+    {
+      "model": "YOLOv8n",
+      "route": "ALL_ROUTES",
+      "peak_static_payload_bytes": 482398081,
+      "static_payload_bytes_samples": 128,
+      "peak_runtime_payload_bytes": 8967589,
+      "runtime_payload_bytes_samples": 128,
+      "peak_network_payload_bytes": 0,
+      "network_payload_bytes_samples": 128
+    }
+  ]
+}

@@ -1,2 +1,2 @@
-model_path,route,route_counts,images,runs,latency_n,mean_ms,p95_ms,accuracy_n,accuracy,coverage,Qwen classifier,YOLO,VLM,Cloud,Crop / OCR,Routing / answer,Other / overhead
-deepseek-flash,ALL_ROUTES,"{""CLOUD_ANSWER"": 168}",128,168,168,6083.294047619048,8251.87,0,,0.0,1961.1625833333333,0.0,0.0,4114.560809523809,0.0,0.538875,7.031779761904806
+model_path,route,route_counts,images,runs,latency_n,mean_ms,p95_ms,accuracy_n,accuracy,coverage,display_accuracy,display_accuracy_n,cloud_assumed_n,Qwen classifier,YOLO,VLM,Cloud,Crop / OCR,Routing / answer,Other / overhead,peak_static_payload_bytes,peak_runtime_payload_bytes,peak_network_payload_bytes,static_payload_bytes_samples,runtime_payload_bytes_samples,network_payload_bytes_samples
+deepseek-flash,ALL_ROUTES,"{""CLOUD_ANSWER"": 168}",128,168,168,6083.294047619048,8251.87,0,,0.0,1.0,168,168,1961.1625833333333,0.0,0.0,4114.560809523809,0.0,0.538875,7.031779761904806,469671328,4704,272385,168,168,168
