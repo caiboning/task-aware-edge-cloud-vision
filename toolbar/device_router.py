@@ -147,12 +147,14 @@ def find_route_profile(
 
 
 def estimate_accuracy(profile, reference_model, scoring_method):
-    """Read compatible decision accuracy; OCR requires explicit Validated F1."""
+    """Read Word F1 for crop OCR and Validated F1 for local VLM OCR."""
+    is_crop_ocr = profile.get("task_type") == "TEXT" and profile.get("route") == "CROP"
+    expected_basis = None if is_crop_ocr else "validated_f1"
     matches = [entry for entry in profile.get("accuracy", [])
                if reference_model is not None and entry.get("reference_models") == [reference_model]
                and entry.get("accuracy_scoring_method") == scoring_method
                and entry.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
-               and (scoring_method != "word_f1" or entry.get("accuracy_basis") == "validated_f1")
+               and (scoring_method != "word_f1" or entry.get("accuracy_basis") == expected_basis)
                and valid_accuracy_score(entry.get("mean")) and entry.get("count", 0) > 0]
     return (matches[0]["mean"], matches[0]["count"]) if len(matches) == 1 else (None, 0)
 

@@ -415,7 +415,7 @@ def checked_history(data, device_id, reference_model, models=MODELS, *, question
         require(accuracy is not None and samples > 0,
                 f"Missing compatible task accuracy for {model}; run migrate_accuracy.py on the calibration directory.")
         coverage_samples = samples
-        if method == "word_f1":
+        if method == "word_f1" and not is_crop:
             # Preserve the scoring-coverage gate; Dual Validation is a separate subset.
             coverage = [entry for entry in route.get("evaluation_coverage", [])
                         if entry["reference_models"] == [reference_model]

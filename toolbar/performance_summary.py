@@ -179,6 +179,7 @@ def aggregate_routes(runs, *, crop_reference_model=None, crop_task_type="ATTRIBU
         accuracies = defaultdict(list)
         evaluation_counts = Counter()
         recalculation_required = 0
+        is_crop_ocr = task == "TEXT" and route == "CROP"
 
         for run in successful:
             evaluation = run.get("evaluation") or {}
@@ -201,7 +202,8 @@ def aggregate_routes(runs, *, crop_reference_model=None, crop_task_type="ATTRIBU
             method = evaluation.get("accuracy_scoring_method")
             current_schema = evaluation.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
             recalculation_required += int(not current_schema or evaluation.get("accuracy_recalculation_required") is True
-                                          or (method == "word_f1" and not has_ocr_decision_metadata(evaluation)))
+                                          or (method == "word_f1" and not is_crop_ocr
+                                              and not has_ocr_decision_metadata(evaluation)))
             if (current_schema and references and evaluation.get("reference_status") == "SUCCESS"
                     and evaluation.get("quality_profile_eligible") is True
                     and evaluation.get("evaluation_valid") is True
@@ -210,7 +212,10 @@ def aggregate_routes(runs, *, crop_reference_model=None, crop_task_type="ATTRIBU
                     and valid_accuracy_score(evaluation.get("accuracy_score"))):
                 # Coverage is about evaluable paired answers, not OCR validation pass rate.
                 evaluation_counts[(references, method)] += 1
-                decision_score = decision_accuracy_score(evaluation)
+                if is_crop_ocr and method == "word_f1":
+                    decision_score = evaluation["accuracy_score"]
+                else:
+                    decision_score = decision_accuracy_score(evaluation)
                 if valid_accuracy_score(decision_score):
                     accuracies[(references, method)].append(decision_score)
 
@@ -285,7 +290,8 @@ def aggregate_routes(runs, *, crop_reference_model=None, crop_task_type="ATTRIBU
             "accuracy": [
                 {"reference_models": list(ref), "accuracy_scoring_method": method,
                  "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
-                 **({"accuracy_basis": "validated_f1"} if method == "word_f1" else {}),
+                 **({"accuracy_basis": "validated_f1"}
+                    if method == "word_f1" and not is_crop_ocr else {}),
                  "count": len(scores), "mean": mean(scores)}
                 for (ref, method), scores in accuracies.items()
             ],
