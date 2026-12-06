@@ -90,7 +90,7 @@ def stage_identity(stage):
 # Route Performance
 # ==============================
 
-def aggregate_routes(runs, *, crop_reference_model=None):
+def aggregate_routes(runs):
     groups = defaultdict(list)
 
     counts = Counter(
@@ -125,26 +125,10 @@ def aggregate_routes(runs, *, crop_reference_model=None):
         if not models or any(m is None for m in models):
             continue
 
-        route = run["route"]
-        if crop_reference_model is not None:
-            # Group the calibrated detect/crop/answer procedure by its planned
-            # route. Keep actual stages and outcomes for reporting and timing.
-            detectors = [m for m in models if m[1] == "ncnn"]
-            clouds = [m for m in models if m[1] == "http_api"]
-            if (task != "ATTRIBUTE" or run.get("requested_route") != "CROP"
-                    or route not in {"CROP", "DETECTIONS", "CLOUD_ANSWER"}
-                    or len(detectors) != 1
-                    or any(m[1] not in {"ncnn", "http_api"} for m in models)
-                    or (route == "DETECTIONS" and clouds)
-                    or (route != "DETECTIONS" and clouds != [(crop_reference_model, "http_api")])):
-                continue
-            route = "CROP"
-            models = [*detectors, (crop_reference_model, "http_api")]
-
         key = (
             run["device_id"],
             task,
-            route,
+            run["route"],
             tuple(sorted(set(models))),
         )
 
@@ -158,9 +142,6 @@ def aggregate_routes(runs, *, crop_reference_model=None):
             r for r in records
             if r.get("status") == "SUCCESS"
         ]
-        if crop_reference_model is not None and not any(r["route"] == "CROP" for r in successful):
-            # Target-absent or full-image-only samples cannot establish crop performance.
-            continue
 
         full = [
             r for r in successful
@@ -226,9 +207,6 @@ def aggregate_routes(runs, *, crop_reference_model=None):
 
             "run_count": len(records),
             "success_count": len(successful),
-            **({"observed_execution_routes": sorted({r["route"] for r in successful}),
-                "execution_route_counts": dict(Counter(r["route"] for r in successful)),
-                "route_basis": "requested_route"} if crop_reference_model is not None else {}),
 
             "end_to_end_latency_ms": summarize(
                 r.get("summary", {}).get("total_latency_ms")
@@ -413,7 +391,7 @@ def aggregate_memory(stages):
 # Performance Profile
 # ==============================
 
-def build_performance_profiles(data=None, *, category=None, reference_model=None):
+def build_performance_profiles(data=None):
     if data is None:
         path = config.OUTPUT_DIR / "model_profiles.json"
 
@@ -427,14 +405,9 @@ def build_performance_profiles(data=None, *, category=None, reference_model=None
             path.read_text(encoding="utf-8-sig")
         )
 
-    category = category or data.get("category")
-    reference_model = reference_model or data.get("compatibility", {}).get("reference_model")
-    if category == "attribute_yolo" and not reference_model:
-        raise ValueError("Attribute YOLO calibration requires its cloud reference model.")
     return {
         "routes": aggregate_routes(
-            data.get("pipeline_runs", []),
-            crop_reference_model=reference_model if category == "attribute_yolo" else None,
+            data.get("pipeline_runs", [])
         ),
 
         "memory": aggregate_memory(

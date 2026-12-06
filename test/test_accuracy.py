@@ -9,26 +9,10 @@ from toolbar.accuracy import (
     normalize_existence,
     normalize_color,
     normalize_ocr,
-    normalize_list,
     run_accuracy,
     calculate_ocr_metrics,
     summarize_ocr_metrics,
 )
-
-
-class ListingPluralTests(unittest.TestCase):
-    def test_giraffe_calibration_answer_matches_plural_cloud_answer(self):
-        pipeline = {"status": "SUCCESS", "question": "What objects are in the image?",
-                    "task_results": [{"semantic_type": "listing",
-                                      "answer": "YOLO detected the following objects: giraffe: 2."}]}
-        reference = {"status": "SUCCESS", "answer": "Two giraffes, trees and foliage."}
-        self.assertEqual(evaluate_answer(pipeline, reference), (1.0, {"giraffe"}, {"giraffe"}))
-
-    def test_regular_compound_and_irregular_plurals(self):
-        self.assertEqual(normalize_list("giraffes, benches, wine glasses, teddy bears, mice, knives"),
-                         {"giraffe", "bench", "wine glass", "teddy bear", "mouse", "knife"})
-        self.assertIsNone(normalize_list("trees and foliage"))
-        self.assertEqual(normalize_list("No objects"), set())
 
 
 class ExistenceNormalizationTests(unittest.TestCase):

@@ -119,12 +119,7 @@ def execute_tasks(
 
                 else:
 
-                    candidate = (selection or {}).get("selected_candidate") or {}
-                    calibrated_fallback = (
-                        (selection or {}).get("calibration", {}).get("category") == "attribute_yolo"
-                        and "CLOUD_ANSWER" in candidate.get("calibrated_execution_routes", [])
-                    )
-                    if routing_context is not None and not calibrated_fallback:
+                    if routing_context is not None:
                         raise RuntimeError("Selected crop unavailable; unverified route change blocked.")
 
                     logger.warning(
