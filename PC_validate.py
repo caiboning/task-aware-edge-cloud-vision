@@ -143,6 +143,7 @@ def checked_history(
     question=validator.QUESTION,
     task_type="TEXT",
     category=None,
+    minimum_valid_coverage=None,
 ):
     selected_models = (
         PC_MODELS if models is None else models
@@ -156,6 +157,7 @@ def checked_history(
         question=question,
         task_type=task_type,
         category=category,
+        minimum_valid_coverage=minimum_valid_coverage,
     )
 
 

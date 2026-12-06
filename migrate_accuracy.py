@@ -20,7 +20,8 @@ def read_json(path):
 
 def files_under(root, filename):
     return sorted(p for p in root.rglob(filename)
-                  if ".accuracy_backups" not in p.parts and p.resolve().is_relative_to(root))
+                  if not {".accuracy_backups", ".publication_backups"}.intersection(p.parts)
+                  and p.resolve().is_relative_to(root))
 
 
 def paired_sources(root):

@@ -6,6 +6,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Minimum fraction of calibration images with a valid task accuracy per model.
+CALIBRATION_MIN_VALID_COVERAGE = 0.95
+
 DATA_DIR = ROOT / "data"
 OUTPUT_DIR = ROOT / "outputs"
 

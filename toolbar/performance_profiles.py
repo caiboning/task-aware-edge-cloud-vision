@@ -4,7 +4,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, evaluate_accuracy_record
+from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, evaluate_accuracy_record, accuracy_failure_reasons
 from toolbar.profiler import update_model_profiles
 
 
@@ -21,6 +21,9 @@ def performance_evaluation(run, baseline):
                  and tasks[0].get("route") == "CLOUD_ANSWER")
     reference_models = sorted({s["model"] for s in (baseline or {}).get("runtime_metrics", [])
                                if s.get("stage") == "deepseek_cloud_inference" and s.get("model")})
+    reasons = accuracy_failure_reasons(run, baseline, score)
+    if not reference_models and "cloud_api_failure" not in reasons and "missing_reference" not in reasons:
+        reasons.append("missing_reference_model")
     return {
         "metric": "task_accuracy",
         "accuracy_schema_version": score["accuracy_schema_version"],
@@ -34,6 +37,8 @@ def performance_evaluation(run, baseline):
         "reference_models": reference_models,
         "reference_status": (baseline or {}).get("status"),
         "accuracy_recalculation_required": not reference_models or (baseline or {}).get("status") != "SUCCESS",
+        "failure_reasons": reasons,
+        "reference_error": (baseline or {}).get("error_message"),
     }
 
 

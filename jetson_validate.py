@@ -377,10 +377,14 @@ def check_negative_log(path, expected_count, models=MODELS, route="FULL_IMAGE"):
                 "Negative control must reject all calibrated local candidates for latency.")
 
 
-def checked_history(data, device_id, reference_model, models=MODELS, *, question=QUESTION, task_type="TEXT", category=None):
+def checked_history(data, device_id, reference_model, models=MODELS, *, question=QUESTION, task_type="TEXT", category=None,
+                    minimum_valid_coverage=None):
     require(data.get("stage_profiles") and data.get("pipeline_runs"), "Missing calibration records")
     from toolbar.performance_summary import build_performance_profiles
     from toolbar.device_router import estimate_accuracy
+    from toolbar import config
+    if minimum_valid_coverage is None:
+        minimum_valid_coverage = config.CALIBRATION_MIN_VALID_COVERAGE
 
     profiles = build_performance_profiles(data, category=category, reference_model=reference_model)
     is_crop = category in CROP_CATEGORIES
@@ -407,12 +411,15 @@ def checked_history(data, device_id, reference_model, models=MODELS, *, question
         accuracy, samples = estimate_accuracy(route, reference_model, accuracy_method_for_task(task_type))
         require(accuracy is not None and samples > 0,
                 f"Missing compatible task accuracy for {model}; run migrate_accuracy.py on the calibration directory.")
+        require(samples / route["run_count"] >= minimum_valid_coverage,
+                f"{model}: valid accuracy coverage {samples}/{route['run_count']} "
+                f"is below {minimum_valid_coverage:.1%}.")
     return profiles
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("check", "calibrate", "validate", "all"), default="check")
+    parser.add_argument("--stage", choices=("check", "calibrate", "validate", "publish", "all"), default="check")
     parser.add_argument("--category", choices=(*CATEGORY_QUESTIONS, "ocr", "vlm", "yolo", "all"))
     parser.add_argument("--strategy", choices=("fixed", "device-aware"), default="fixed")
     parser.add_argument("--question", default=None, help="Question to calibrate or validate (default: Read text).")
@@ -428,7 +435,16 @@ def parse_args(argv=None):
                         default=Path(os.getenv("OLLAMA_MODELS") or ROOT.parent / "ollama_models"))
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--reference-retries", type=int, default=2,
-                        help="Retry failed OCR cloud references 0-3 times without rerunning local inference (default: 2).")
+                        help="Retry transient cloud reference failures 0-3 times (default: 2).")
+    from toolbar import config
+    parser.add_argument("--minimum-valid-coverage", type=float, default=config.CALIBRATION_MIN_VALID_COVERAGE,
+                        help="Minimum valid accuracy fraction per model (default: 0.95).")
+    parser.add_argument("--rescore", choices=("invalid", "all"), default="invalid",
+                        help="Saved evaluations to recalculate during publish (default: invalid).")
+    parser.add_argument("--retry-invalid-references", action="store_true",
+                        help="During publish, request new cloud references only for failed/unparseable references.")
+    parser.add_argument("--independent-references", action="store_true",
+                        help="Keep separate detector references during publish instead of sharing by image/question.")
     args = parser.parse_args(argv)
     if args.category == "ocr":
         args.category = "text"
@@ -443,6 +459,12 @@ def parse_args(argv=None):
         parser.error("--repetitions must be at least 3")
     if not 0 <= args.reference_retries <= 3:
         parser.error("--reference-retries must be between 0 and 3")
+    if not 0 < args.minimum_valid_coverage <= 1:
+        parser.error("--minimum-valid-coverage must be greater than 0 and at most 1")
+    if args.stage == "publish" and args.category not in {*LOCAL_CATEGORIES, "yolo", "vlm"}:
+        parser.error("--stage publish requires a local --category, yolo, or vlm")
+    if args.retry_invalid_references and args.stage != "publish":
+        parser.error("--retry-invalid-references requires --stage publish")
     for name in ("cal_dir", "eval_dir", "profile_dir", "ollama_models"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
     return args
@@ -472,14 +494,14 @@ def category_result_summary(records, category, expected_count):
             "payload_samples": len(payloads), "status": "PASS" if matched == len(records) else "FAILED"}
 
 
-def publish_category_history(profile, category, history_dir, *, incomplete=False):
+def publish_category_history(profile, category, history_dir, *, incomplete=False, history_data=None, manifest_data=None):
     """Publish calibration, or an explicitly unusable progress snapshot.
 
     Category history is a raw, category-indexed collection of successful runs.
     Recalibrating the same question replaces its contribution, not other questions.
     Device-aware routing reads this file after selecting the local task category.
     """
-    manifest = read_json(history_dir / "calibration_manifest.json")
+    manifest = manifest_data if manifest_data is not None else read_json(history_dir / "calibration_manifest.json")
     require(incomplete or manifest.get("status") == "COMPLETE", "Cannot publish incomplete calibration")
     require(not incomplete or manifest.get("status") != "COMPLETE", "Complete calibration is not a progress snapshot")
     task_type, route, _ = LOCAL_CATEGORIES[category]
@@ -492,7 +514,7 @@ def publish_category_history(profile, category, history_dir, *, incomplete=False
     compatibility = {"device_id": env["device"]["device_id"],
                      "reference_model": env["reference_model"], "settings": env["settings"],
                      "models": list(models)}
-    history = read_json(history_dir / "model_profiles.json")
+    history = history_data if history_data is not None else read_json(history_dir / "model_profiles.json")
     require(all(isinstance(history.get(k), list) and (incomplete or history[k])
                 for k in ("stage_profiles", "pipeline_runs")), "Missing calibration measurements")
     target = profile / "model_profiles.json"
@@ -566,6 +588,9 @@ def publish_category_history(profile, category, history_dir, *, incomplete=False
             temporary.unlink(missing_ok=True)
             raise
     try:
+        if target.exists():
+            from toolbar.calibration_quality import backup_files
+            backup_files(profile, [target])
         os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
@@ -600,6 +625,15 @@ def run_categories(args):
                 question_args.profile_dir = profile
                 question_args.expected_task = LOCAL_TASK_TYPES[category]
                 question_args.calibration_category = category
+                if args.stage == "publish":
+                    from toolbar.calibration_publication import publish_existing
+                    code = publish_existing(question_args, sys.modules[__name__])
+                    summary["status"] = "PASS" if code == 0 else "FAILED"
+                    summary["question_profile_dir"] = str(history_dir)
+                    summary["category_history"] = str(profile / "model_profiles.json")
+                    write_json(session / "summary.json", summary)
+                    summaries[category] = summary
+                    continue
                 code = run_question(question_args)
                 detail_path = history_dir / "sessions" / args.stage / "summary.json"
                 summary["detail"] = str(detail_path)
@@ -722,27 +756,28 @@ def run_question(args):
                     baseline_path = results_path.with_name("baseline_results.json")
                     references = {(r.get("image"), r.get("question")): r
                                   for r in read_json(baseline_path)} if baseline_path.exists() else {}
-                    for result in results:
-                        record = associated.get(result.get("run_id"), {})
-                        evaluation = record.get("evaluation", {})
-                        require(evaluation.get("quality_profile_eligible") is True
-                                and evaluation.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
-                                and evaluation.get("evaluation_valid") is True
-                                and valid_accuracy_score(evaluation.get("accuracy_score"))
-                                and evaluation.get("reference_status") == "SUCCESS"
-                                and evaluation.get("reference_models") == [environment["reference_model"]],
-                                f"Benchmark association/quality evaluation failed for {result.get('image')}: "
-                                + (references.get((result.get("image"), result.get("question")), {}).get("error_message")
-                                   or "Missing or invalid paired task accuracy; inspect benchmark logs."))
+                    from toolbar.calibration_quality import coverage_report
+                    records = [associated.get(r.get("run_id"), {}) for r in results]
+                    quality = coverage_report(records, environment["reference_model"],
+                                              accuracy_method_for_task(task_type), len(results))
+                    summary.setdefault("evaluation_coverage", {})[model] = quality
+                    print(f"{model}: valid={quality['valid']}, invalid={quality['invalid']}, "
+                          f"coverage={quality['coverage']:.2%}; failures={quality['failure_counts']}")
+                    require(quality["coverage"] >= args.minimum_valid_coverage,
+                            f"{model}: valid evaluation coverage {quality['valid']}/{quality['total']} "
+                            f"is below {args.minimum_valid_coverage:.1%}: {quality['failure_counts']}")
                     checked_history(history, device_id, environment["reference_model"], (model,),
-                                    question=args.question, task_type=task_type, category=args.calibration_category)
+                                    question=args.question, task_type=task_type, category=args.calibration_category,
+                                    minimum_valid_coverage=args.minimum_valid_coverage)
                     summary["completed"].append(model)
                     summary["model_status"][model] = {"status": "PASS"}
                 except Exception as error:
                     summary["model_status"][model] = {"status": "FAILED", "error": str(error)}
                     print(f"FAILED: {model}: {error}; continuing with remaining models.", file=sys.stderr)
                 finally:
-                    manifest.update(task_type=task_type, model_status=summary["model_status"])
+                    manifest.update(task_type=task_type, model_status=summary["model_status"],
+                                    minimum_valid_coverage=args.minimum_valid_coverage,
+                                    evaluation_coverage=summary.get("evaluation_coverage", {}))
                     write_json(profile_dir / "calibration_manifest.json", manifest)
                     write_json(session / "summary.json", summary)
             failures = {model: result["error"] for model, result in summary["model_status"].items()
@@ -764,7 +799,8 @@ def run_question(args):
 
         if args.stage != "check":
             profiles = checked_history(read_json(profile_path), device_id, environment["reference_model"], models,
-                                       question=args.question, task_type=task_type, category=args.calibration_category)
+                                       question=args.question, task_type=task_type, category=args.calibration_category,
+                                    minimum_valid_coverage=args.minimum_valid_coverage)
             write_json(session / "performance_profiles.json", profiles)
 
         if args.stage in {"validate", "all"}:

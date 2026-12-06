@@ -59,6 +59,9 @@ def normalize_existence(answer):
     if re.match(r"^(no|nope)(\b|$)", text):
         return False
 
+    if re.search(r"\bthere does not appear to be\b", text):
+        return False
+
     if re.search(r"\b(there (is|are)|i (can )?see)\b", text):
         if re.search(r"\b(no|not|none|zero)\b", text):
             return False
@@ -76,6 +79,11 @@ def normalize_counting(answer):
     digits = re.findall(r"\b\d+\b", text)
     if digits:
         return int(digits[0])
+
+    if re.search(r"\bnot a single\b", text):
+        return 0
+    if re.search(r"\b(?:there is|there appears to be) a single\b", text):
+        return 1
 
     words = re.findall(
         r"\b(?:" + "|".join(NUMBER_WORDS) + r")\b",
@@ -140,6 +148,9 @@ def normalize_list(answer):
     text = str(answer).strip().lower()
     if not text:
         return None
+
+    if re.fullmatch(r"yolo did not detect any supported objects\.?", text):
+        return set()
 
     matches = []
 
@@ -805,6 +816,29 @@ def evaluate_accuracy_record(pipeline_result, baseline_result):
         ),
         "ocr_metrics": ocr_metrics,
     }
+
+
+def accuracy_failure_reasons(run, baseline, score=None):
+    """Explain unevaluable answers separately from valid wrong answers."""
+    reasons = []
+    if run.get("status") != "SUCCESS":
+        reasons.append("pipeline_failure")
+    if baseline is None:
+        reasons.append("missing_reference")
+    elif baseline.get("status") != "SUCCESS":
+        reasons.append("cloud_api_failure")
+    if reasons:
+        return reasons
+    score = score or evaluate_accuracy_record(run, baseline)
+    if score["evaluation_valid"]:
+        return []
+    if len(run.get("task_results", [])) != 1:
+        return ["unsupported_task_structure"]
+    if score["pipeline_normalized"] is None:
+        reasons.append("local_answer_parse_failure")
+    if score["baseline_normalized"] is None:
+        reasons.append("reference_answer_parse_failure")
+    return reasons or ["invalid_accuracy"]
 
 
 def run_accuracy(output_dir):
