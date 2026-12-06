@@ -215,7 +215,7 @@ def chart_set(plt, directory, category, question, device, stats, memory, referen
         if v['accuracy'] is not None:
             score=v['accuracy']*100
             ax.bar(i, score, color='#319e89', width=.65)
-            ax.text(i, score+2, f"{score:.2f}%\n{v['accuracy_n']}/{v['runs']} valid", ha='center', fontsize=9)
+            ax.text(i, score+2, f"{score:.2f}%", ha='center', fontsize=9)
         else:
             ax.text(i, 3, 'N/A\n(no valid score)', ha='center', fontsize=9)
     ax.set_xticks(xs, labels); ax.set_ylabel('Mean task accuracy (%)'); ax.set_ylim(0,115)

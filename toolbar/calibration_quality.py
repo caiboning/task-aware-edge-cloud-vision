@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, valid_accuracy_score
-from toolbar.performance_profiles import performance_evaluation
+from toolbar.performance_profiles import performance_evaluation, has_ocr_decision_metadata
 
 
 def read_json(path):
@@ -47,6 +47,7 @@ def backup_files(root, paths):
 
 
 def valid_evaluation(evaluation, reference_model, method):
+    """Scoring coverage only: OCR validation eligibility is not this denominator."""
     return (evaluation.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
             and evaluation.get("evaluation_valid") is True
             and evaluation.get("quality_profile_eligible") is True
@@ -99,7 +100,9 @@ def rescore_records(history, results, references, reference_model, method, *, in
         reference = paired.get(run["image"])
         if reference is not None and reference.get("question") != run.get("question"):
             raise ValueError(f"Reference question mismatch: {run['image']}")
-        if not invalid_only or not valid_evaluation(record.get("evaluation", {}), reference_model, method):
+        evaluation = record.get("evaluation", {})
+        if (not invalid_only or not valid_evaluation(evaluation, reference_model, method)
+                or (method == "word_f1" and not has_ocr_decision_metadata(evaluation))):
             record["evaluation"] = performance_evaluation(run, reference)
         selected.append(record)
     return selected

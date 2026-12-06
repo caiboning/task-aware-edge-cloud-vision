@@ -47,6 +47,8 @@ def history(category, question, memory=100):
             "evaluation": {"metric": "task_accuracy", "accuracy_schema_version": 2,
                            "accuracy_score": 1.0, "evaluation_valid": True, "reference_status": "SUCCESS",
                            "accuracy_scoring_method": "word_f1" if task == "TEXT" else "exact_agreement",
+                           **({"accuracy_basis": "validated_f1", "included_in_validated_accuracy": True,
+                               "validated_accuracy_score": 1.0} if task == "TEXT" else {}),
                            "quality_profile_eligible": True,
                            "agreement": 1, "reference_models": [DEEPSEEK_MODEL]}}],
     }

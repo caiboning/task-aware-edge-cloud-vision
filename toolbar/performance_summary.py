@@ -9,6 +9,7 @@ from toolbar import config
 from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, valid_accuracy_score
 from toolbar.calibration_categories import CROP_CATEGORIES, LOCAL_CATEGORIES
 from toolbar.payload_totals import model_key
+from toolbar.performance_profiles import decision_accuracy_score, has_ocr_decision_metadata
 
 
 MODEL_BACKENDS = {
@@ -176,6 +177,7 @@ def aggregate_routes(runs, *, crop_reference_model=None, crop_task_type="ATTRIBU
         # Keep agreement with different reference models separate.
         agreements = defaultdict(list)
         accuracies = defaultdict(list)
+        evaluation_counts = Counter()
         recalculation_required = 0
 
         for run in successful:
@@ -198,14 +200,19 @@ def aggregate_routes(runs, *, crop_reference_model=None, crop_task_type="ATTRIBU
 
             method = evaluation.get("accuracy_scoring_method")
             current_schema = evaluation.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
-            recalculation_required += int(not current_schema or evaluation.get("accuracy_recalculation_required") is True)
+            recalculation_required += int(not current_schema or evaluation.get("accuracy_recalculation_required") is True
+                                          or (method == "word_f1" and not has_ocr_decision_metadata(evaluation)))
             if (current_schema and references and evaluation.get("reference_status") == "SUCCESS"
                     and evaluation.get("quality_profile_eligible") is True
                     and evaluation.get("evaluation_valid") is True
                     and evaluation.get("accuracy_recalculation_required") is not True
                     and method in {"word_f1", "jaccard", "exact_agreement"}
                     and valid_accuracy_score(evaluation.get("accuracy_score"))):
-                accuracies[(references, method)].append(evaluation["accuracy_score"])
+                # Coverage is about evaluable paired answers, not OCR validation pass rate.
+                evaluation_counts[(references, method)] += 1
+                decision_score = decision_accuracy_score(evaluation)
+                if valid_accuracy_score(decision_score):
+                    accuracies[(references, method)].append(decision_score)
 
         # Aggregate model-stage latency once per request.
         stage_latencies = defaultdict(list)
@@ -278,10 +285,17 @@ def aggregate_routes(runs, *, crop_reference_model=None, crop_task_type="ATTRIBU
             "accuracy": [
                 {"reference_models": list(ref), "accuracy_scoring_method": method,
                  "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
+                 **({"accuracy_basis": "validated_f1"} if method == "word_f1" else {}),
                  "count": len(scores), "mean": mean(scores)}
                 for (ref, method), scores in accuracies.items()
             ],
             "accuracy_recalculation_required_count": recalculation_required,
+            **({"evaluation_coverage": [
+                {"reference_models": list(ref), "accuracy_scoring_method": method,
+                 "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
+                 "valid": count, "total": len(records), "coverage": count / len(records)}
+                for (ref, method), count in evaluation_counts.items() if method == "word_f1"
+            ]} if task == "TEXT" or any(method == "word_f1" for _, method in evaluation_counts) else {}),
 
             "payload": {
                 field: summarize(

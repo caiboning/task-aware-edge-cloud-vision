@@ -1,4 +1,4 @@
-"""Primary accuracy survives reporting, calibration, aggregation, and routing."""
+"""Report scores and decision accuracy survive calibration and routing."""
 
 import contextlib
 import copy
@@ -30,6 +30,9 @@ def pair(task="TEXT", prediction="Apple Banana Pear", reference="Apple Banana Or
            "status": "SUCCESS", "task_type": task, "route": "FULL_IMAGE", "answer": prediction,
            "task_plan": {"tasks": [{"attribute": "color"}]},
            "task_results": [{"semantic_type": semantic, "answer": prediction, "route": "FULL_IMAGE"}]}
+    if task == "TEXT":
+        run["task_results"][0].update(ocr_validation_applied=True, ocr_metadata={
+            "accuracy_eligible": True, "manual_review_required": False, "status": "REGION_SUPPORTED_TEXT"})
     baseline = {"image": run["image"], "question": question, "status": "SUCCESS", "answer": reference,
                 "runtime_metrics": [{"stage": "deepseek_cloud_inference", "model": DEEPSEEK_MODEL}]}
     return run, baseline
@@ -86,14 +89,16 @@ class UnifiedAccuracyTests(unittest.TestCase):
         data["pipeline_runs"] = []
         for value in (0.6, 0.8, 1.0):
             row = copy.deepcopy(template)
-            row["evaluation"] = {**performance_evaluation(run, baseline), "accuracy_score": value}
+            row["evaluation"] = {**performance_evaluation(run, baseline), "accuracy_score": value,
+                                 "validated_accuracy_score": value}
             row["run_id"] = str(len(data["pipeline_runs"]))
             data["pipeline_runs"].append(row)
         route = build_performance_profiles(data)["routes"][0]
         self.assertAlmostEqual(estimate_accuracy(route, DEEPSEEK_MODEL, "word_f1")[0], 0.8)
         for value in (0, None, True, float("nan"), -0.1, 1.1):
             row = copy.deepcopy(template)
-            row["evaluation"] = {**performance_evaluation(run, baseline), "accuracy_score": value}
+            row["evaluation"] = {**performance_evaluation(run, baseline), "accuracy_score": value,
+                                 "validated_accuracy_score": value}
             row["run_id"] = str(len(data["pipeline_runs"]))
             data["pipeline_runs"].append(row)
         route = build_performance_profiles(data)["routes"][0]
@@ -155,7 +160,8 @@ class UnifiedAccuracyTests(unittest.TestCase):
         resource = data["stage_profiles"][0]
         data["stage_profiles"] = [{**resource, "benchmark_id": str(i)} for i in range(3)]
         for value in (0, 2 / 3):
-            data["pipeline_runs"][0]["evaluation"] = {**performance_evaluation(run, baseline), "accuracy_score": value}
+            data["pipeline_runs"][0]["evaluation"] = {**performance_evaluation(run, baseline), "accuracy_score": value,
+                                                     "validated_accuracy_score": value}
             profiles = checked_history(data, "jetson", DEEPSEEK_MODEL, models=[MODEL], question=run["question"])
             self.assertEqual(estimate_accuracy(profiles["routes"][0], DEEPSEEK_MODEL, "word_f1"), (value, 1))
         data["pipeline_runs"][0]["evaluation"] = recorded(run)["pipeline_runs"][0]["evaluation"]
@@ -177,7 +183,7 @@ class UnifiedAccuracyTests(unittest.TestCase):
             self.assertTrue(any("Historical accuracy unavailable" in r
                                 for r in result["pending_candidates"][0]["unknown_reasons"]))
 
-    def test_ranking_and_minimum_constraint_use_primary_accuracy(self):
+    def test_ranking_and_minimum_constraint_use_decision_accuracy(self):
         run, baseline = pair()
         data = recorded(run)
         data["pipeline_runs"][0]["evaluation"] = performance_evaluation(run, baseline)
@@ -247,15 +253,19 @@ class AccuracyMigrationTests(unittest.TestCase):
             self.assertEqual({k: v for k, v in old_run.items() if k != "evaluation"},
                              {k: v for k, v in new_run.items() if k != "evaluation"})
             self.assertEqual(new_run["evaluation"]["accuracy_score"], 2 / 3)
+            self.assertEqual(new_run["evaluation"]["validated_accuracy_score"], 2 / 3)
             for embedded in updated.get("question_calibrations", {}).values():
                 self.assertEqual(embedded["history"]["pipeline_runs"], updated["pipeline_runs"])
         for p in originals:
             if p.name == "performance_profiles.json":
                 old, new = json.loads(originals[p]), json.loads(p.read_bytes())
+                self.assertEqual(new["routes"][0]["accuracy"][0]["accuracy_basis"], "validated_f1")
+                self.assertEqual(new["routes"][0]["evaluation_coverage"][0]["valid"], 1)
                 new.pop("accuracy_schema_version")
                 for route in old["routes"] + new["routes"]:
                     route.pop("accuracy", None)
                     route.pop("accuracy_recalculation_required_count", None)
+                    route.pop("evaluation_coverage", None)
                 self.assertEqual(old, new)
         self.assertEqual(json.loads((self.source / "calibration_manifest.json").read_text())["status"], "IN_PROGRESS")
         self.assertEqual(plan_migration(self.root)[0], {})

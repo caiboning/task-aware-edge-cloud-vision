@@ -243,6 +243,8 @@ class CalibrationProgressTests(unittest.TestCase):
                         "classification_reused": False, "stages": result["runtime_metrics"],
                         "summary": {"total_latency_ms": 10}, "evaluation": {
                             "accuracy_schema_version": 2, "accuracy_scoring_method": "word_f1",
+                            "accuracy_basis": "validated_f1", "included_in_validated_accuracy": True,
+                            "validated_accuracy_score": 0.5,
                             "accuracy_score": 0.5, "evaluation_valid": True,
                             "quality_profile_eligible": not (category == "text" and fail_first and model == models[0]),
                             "reference_status": "SUCCESS", "reference_models": [DEEPSEEK_MODEL]}})

@@ -155,6 +155,8 @@ def plan_migration(root, artifacts_root=None):
             accuracy = by_route.get(route_key(route), {})
             route["accuracy"] = accuracy.get("accuracy", [])
             route["accuracy_recalculation_required_count"] = accuracy.get("accuracy_recalculation_required_count", 1)
+            if "evaluation_coverage" in accuracy:
+                route["evaluation_coverage"] = accuracy["evaluation_coverage"]
         snapshot["accuracy_schema_version"] = ACCURACY_SCHEMA_VERSION
         plan(path, snapshot)
     report["changed_files"] = len(changes)

@@ -82,6 +82,8 @@ class AttributeCalibrationTests(unittest.TestCase):
                             "stages": record["runtime_metrics"], "summary": {"total_latency_ms": 10 + index},
                             "evaluation": {"accuracy_schema_version": 2, "accuracy_score": self.scores[model], "evaluation_valid": True,
                                            "accuracy_scoring_method": self.method,
+                                           **({"accuracy_basis": "validated_f1", "included_in_validated_accuracy": True,
+                                               "validated_accuracy_score": self.scores[model]} if self.task_type == "TEXT" else {}),
                                            "quality_profile_eligible": True, "reference_status": "SUCCESS",
                                            "reference_models": [DEEPSEEK_MODEL], "metric": "cloud_agreement",
                                            "agreement": 1}})

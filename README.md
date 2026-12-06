@@ -140,20 +140,34 @@ results.json + baseline_results.json
   -> model_profiles.json / pipeline_runs[].evaluation
   -> performance_summary.py (mean by device, task, route, models, reference, metric)
   -> device_router.py (eligibility and minimum accuracy)
-  -> model_selection.py (primary accuracy ranking)
+  -> model_selection.py (decision accuracy ranking)
 ```
 
 Accuracy schema version `2` stores `accuracy_score`, `accuracy_scoring_method`,
 and `evaluation_valid`. A valid zero counts as a sample; missing or invalid
-scores do not. Continuous scores stay continuous: OCR scores `0.6, 0.8, 1.0`
+scores do not. Continuous scores stay continuous: eligible OCR scores `0.6, 0.8, 1.0`
 produce a mean of `0.8`. Different scoring methods and cloud references are
 aggregated separately. Candidate diagnostics expose `estimated_accuracy`,
 `accuracy_scoring_method`, and `accuracy_sample_count`. Legacy `cloud_agreement`
 and `estimated_agreement` remain diagnostics only. Automatically credited complex
 cloud answers are excluded from historical quality estimates.
 
-The existing OCR double-validation report remains unchanged: its validated subset
-is reported separately from overall task accuracy. Shared scoring applies to
+OCR routing, model selection, minimum accuracy constraints, and calibration
+accuracy profiles use **Validated F1 only**. The subset is exactly the existing
+`included_in_validated_accuracy` decision from `validation_details()`; the OCR
+validation algorithm is unchanged. Eligible `REGION_SUPPORTED_TEXT` and
+`NO_READABLE_TEXT` samples count, including F1 = 0. `UNVERIFIED_TEXT` and
+`OCR_RECOGNITION_FAILED` are excluded from both the sum and denominator.
+
+Primary F1 remains available in reports and raw evaluation records for reporting
+and scoring-coverage auditing. It is never a decision metric or a fallback.
+Records persist `included_in_validated_accuracy` and `validated_accuracy_score`;
+OCR decision summaries are tagged `accuracy_basis: validated_f1`. Legacy OCR
+profiles without this evidence cannot supply decision accuracy. Offline
+`--stage publish` or migration can recover it from saved `results.json` validation
+metadata; missing validation evidence remains excluded, without rerunning OCR or
+inventing eligibility. The separate overall and validated reports are unchanged.
+Shared scoring applies to
 Jetson, Raspberry Pi, and PC histories; it does not add discrete GPU VRAM
 measurement or change device eligibility rules.
 
@@ -226,9 +240,9 @@ ROUTING_CLOUD_ALLOWED = True
 ```
 
 `ROUTING_MINIMUM_AGREEMENT` retains its name for compatibility, but now limits the
-primary task accuracy in `[0, 1]`: Word F1 for OCR, Jaccard for listing, and exact
+decision accuracy in `[0, 1]`: Validated F1 for OCR, Jaccard for listing, and exact
 agreement for other tasks. `None` disables the minimum constraint. Eligible
-preferred-route candidates are ranked by higher primary accuracy, then lower
+preferred-route candidates are ranked by higher decision accuracy, then lower
 latency, network payload, runtime payload, and finally model ID. Resource and
 network eligibility checks still apply before ranking.
 
@@ -344,6 +358,22 @@ at least 95% of its calibration images; configure this with
 `CALIBRATION_MIN_VALID_COVERAGE` or `--minimum-valid-coverage` (alias `--min-coverage`).
 Invalid evaluations remain in the records but are excluded from accuracy;
 latency includes all successful pipeline runs.
+For OCR, this 95% gate measures successful scoring against a usable reference,
+independently of Dual Validation eligibility. It is not a 95% validation pass-rate
+requirement. A model still needs at least one eligible Validated F1 sample to
+provide calibration accuracy; a valid zero satisfies that requirement.
+
+To refresh existing OCR category profiles using saved answers and validation
+metadata, without local inference or cloud requests:
+
+```bash
+python jetson_validate.py --stage publish --category text
+python jetson_validate.py --stage publish --category text_yolo
+```
+
+For a custom calibration question, append the original `--question "..."`.
+Missing validation metadata cannot be recovered from primary scores alone;
+such samples remain excluded from decision accuracy.
 
 Among compatible, eligible experiments, publishing prefers the largest image count
 per model, then the highest overall evaluation coverage. Equal counts and coverage

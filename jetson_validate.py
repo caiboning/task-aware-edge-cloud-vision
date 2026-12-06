@@ -410,11 +410,21 @@ def checked_history(data, device_id, reference_model, models=MODELS, *, question
                 + ("Crop calibration needs images with a visible target and a successful crop." if is_crop else ""))
         route = routes[0]
         require(route["end_to_end_latency_ms"]["count"] > 0, f"Missing E2E latency for {model}")
-        accuracy, samples = estimate_accuracy(route, reference_model, accuracy_method_for_task(task_type))
+        method = accuracy_method_for_task(task_type)
+        accuracy, samples = estimate_accuracy(route, reference_model, method)
         require(accuracy is not None and samples > 0,
                 f"Missing compatible task accuracy for {model}; run migrate_accuracy.py on the calibration directory.")
-        require(samples / route["run_count"] >= minimum_valid_coverage,
-                f"{model}: valid accuracy coverage {samples}/{route['run_count']} "
+        coverage_samples = samples
+        if method == "word_f1":
+            # Preserve the scoring-coverage gate; Dual Validation is a separate subset.
+            coverage = [entry for entry in route.get("evaluation_coverage", [])
+                        if entry["reference_models"] == [reference_model]
+                        and entry["accuracy_scoring_method"] == method
+                        and entry["accuracy_schema_version"] == ACCURACY_SCHEMA_VERSION]
+            require(len(coverage) == 1, f"Missing scoring coverage for {model}")
+            coverage_samples = coverage[0]["valid"]
+        require(coverage_samples / route["run_count"] >= minimum_valid_coverage,
+                f"{model}: valid accuracy coverage {coverage_samples}/{route['run_count']} "
                 f"is below {minimum_valid_coverage:.1%}.")
     return profiles
 

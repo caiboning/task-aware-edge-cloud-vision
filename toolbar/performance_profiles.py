@@ -6,6 +6,23 @@ from pathlib import Path
 
 from toolbar.accuracy import ACCURACY_SCHEMA_VERSION, evaluate_accuracy_record, accuracy_failure_reasons
 from toolbar.profiler import update_model_profiles
+from toolbar.validated_accuracy import validation_details
+
+
+def has_ocr_decision_metadata(evaluation):
+    """Distinguish saved validation decisions from legacy primary-only scores."""
+    return (evaluation.get("accuracy_basis") == "validated_f1"
+            and type(evaluation.get("included_in_validated_accuracy")) is bool
+            and "validated_accuracy_score" in evaluation)
+
+
+def decision_accuracy_score(evaluation):
+    """OCR has no fallback to primary F1, including when validation is absent."""
+    if evaluation.get("accuracy_scoring_method") == "word_f1":
+        if has_ocr_decision_metadata(evaluation) and evaluation["included_in_validated_accuracy"]:
+            return evaluation["validated_accuracy_score"]
+        return None
+    return evaluation.get("accuracy_score")
 
 
 # ==============================
@@ -13,7 +30,7 @@ from toolbar.profiler import update_model_profiles
 # ==============================
 
 def performance_evaluation(run, baseline):
-    """Return primary task accuracy and legacy diagnostics for one paired run."""
+    """Keep report scores and persist OCR's existing validated-subset decision."""
     score = evaluate_accuracy_record(run, baseline)
     tasks = run.get("task_results", [])
     automatic = (len(tasks) == 1
@@ -24,13 +41,15 @@ def performance_evaluation(run, baseline):
     reasons = accuracy_failure_reasons(run, baseline, score)
     if not reference_models and "cloud_api_failure" not in reasons and "missing_reference" not in reasons:
         reasons.append("missing_reference_model")
-    return {
+    evaluation = {
         "metric": "task_accuracy",
         "accuracy_schema_version": score["accuracy_schema_version"],
         "accuracy_score": score["accuracy_score"],
         "accuracy_scoring_method": score["accuracy_scoring_method"],
         "evaluation_valid": score["evaluation_valid"],
         "agreement": score["agreement"],
+        # This measures scoring/reference validity for the 95% coverage check.
+        # OCR decision eligibility is a separate, stricter validated subset.
         "quality_profile_eligible": (score["evaluation_valid"] and not automatic
                                      and bool(reference_models) and (baseline or {}).get("status") == "SUCCESS"),
         "automatic_agreement": automatic,
@@ -40,6 +59,12 @@ def performance_evaluation(run, baseline):
         "failure_reasons": reasons,
         "reference_error": (baseline or {}).get("error_message"),
     }
+    if score["accuracy_scoring_method"] == "word_f1":
+        details = validation_details(run, score)
+        evaluation.update(details)
+        evaluation.update(accuracy_basis="validated_f1", validated_accuracy_score=(
+            score["accuracy_score"] if details["included_in_validated_accuracy"] else None))
+    return evaluation
 
 
 def associate_performance_results(output_dir):
