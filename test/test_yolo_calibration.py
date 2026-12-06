@@ -118,6 +118,7 @@ class YoloCalibrationTests(unittest.TestCase):
                 output.mkdir(parents=True)
                 model = job.get("model", "YOLO11n")
                 record = result(model, task)
+                record["question"] = job["question"]
                 if job["kind"] == "fixed":
                     record["run_id"] = str(len(jobs))
                     history["pipeline_runs"].append({

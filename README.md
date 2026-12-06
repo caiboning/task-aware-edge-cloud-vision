@@ -337,14 +337,43 @@ Validation disables the normal latency limit in its subprocesses and applies
 1 ms only for the negative control; a later `main.py` run uses your configured
 routing constraints, including the current 4000 ms limit.
 
-Each category publishes its aggregate `model_profiles.json` only after successful
-calibration. Different questions remain separate below that category. Repeating
-the same question replaces its measurements and stage session; publishing
-replaces only that question's contribution to the aggregate. A failed attempt
-leaves the last successfully published category history available. Older YOLO
+Each category publishes one question's complete experiment in `model_profiles.json`.
+Different questions remain separate below that category and are never accumulated
+into the published profile. Each model must have valid accuracy evaluations for
+at least 95% of its calibration images; configure this with
+`CALIBRATION_MIN_VALID_COVERAGE` or `--minimum-valid-coverage` (alias `--min-coverage`).
+Invalid evaluations remain in the records but are excluded from accuracy;
+latency includes all successful pipeline runs.
+
+Among compatible, eligible experiments, publishing prefers the largest image count
+per model, then the highest overall evaluation coverage. Equal counts and coverage
+keep the previously published snapshot. Repeating the same question replaces its
+raw measurements and stage session; a smaller rerun does not replace a larger
+published experiment. Previous published snapshots are backed up in
+`category_profile_backups/`. A failed attempt leaves the last successfully published
+category history available. Older YOLO
 benchmark-only files are not complete resource calibrations. When a new category
 calibration is published, an old untagged file is preserved once as
 `legacy_model_profiles.json` rather than mixed into the new aggregate.
+
+Recheck saved calibration results and publish without rerunning local inference:
+
+```bash
+# Existence, counting, and listing; default questions and 95% coverage per model.
+python jetson_validate.py --stage publish --category yolo --min-coverage 0.95
+
+# For a custom question, select its category and supply the original question.
+python jetson_validate.py --stage publish --category counting --question "How many people?"
+```
+
+When saved benchmark results are available, publishing reuses predictions and cloud
+references and recalculates invalid accuracy evaluations. Detection models share
+one valid reference per image/question by default. Use `--rescore all` to recalculate
+all scores, or `--retry-invalid-references --reference-retries 2` to retry only failed
+or unparseable cloud references. The latter makes cloud requests; neither option
+reruns local inference. The publication audit records coverage and failure reasons
+in the question's `sessions/publish/` directory. If only a raw question profile is
+available, publishing checks its existing scores without recalculating them.
 
 After calibration, `main.py` selects the category and model automatically:
 

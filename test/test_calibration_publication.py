@@ -68,7 +68,7 @@ class PublicationTests(unittest.TestCase):
         return validation.main(["--stage", "publish", "--category", category, "--question", question,
                                 "--profile-dir", str(self.root), *extra])
 
-    def test_same_question_replaces_20_with_128_other_question_accumulates(self):
+    def test_larger_experiment_replaces_previous_without_accumulating_questions(self):
         self.experiment()
         self.assertEqual(self.publish(), 0)
         aggregate = self.root / "categories/counting/model_profiles.json"
@@ -90,8 +90,9 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(route["accuracy"][0]["count"], 122)
         self.experiment("How many cars?")
         self.assertEqual(self.publish("How many cars?"), 0)
-        self.assertEqual(len(read_json(aggregate)["pipeline_runs"]), 444)
-        self.assertTrue(any(p.read_bytes() == old for p in aggregate.parent.glob(".publication_backups/*/model_profiles.json")))
+        self.assertEqual(len(read_json(aggregate)["pipeline_runs"]), 384)
+        self.assertEqual(read_json(aggregate)["benchmark_questions"], ["How many people?"])
+        self.assertTrue(any(p.read_bytes() == old for p in aggregate.parent.glob("category_profile_backups/*.json")))
         self.workers.assert_not_called()
         self.preflight.assert_not_called()
         self.cloud.assert_not_called()

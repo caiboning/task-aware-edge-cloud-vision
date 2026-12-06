@@ -2,12 +2,14 @@
 
 Use the project's Jetson Python environment. The default action is a preflight
 check; inference and cloud evaluation require --stage calibrate or --stage all.
+Use --stage publish to rebuild category profiles from saved calibration data.
 """
 
 import argparse
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -437,7 +439,7 @@ def parse_args(argv=None):
     parser.add_argument("--reference-retries", type=int, default=2,
                         help="Retry transient cloud reference failures 0-3 times (default: 2).")
     from toolbar import config
-    parser.add_argument("--minimum-valid-coverage", type=float, default=config.CALIBRATION_MIN_VALID_COVERAGE,
+    parser.add_argument("--minimum-valid-coverage", "--min-coverage", type=float, default=config.CALIBRATION_MIN_VALID_COVERAGE,
                         help="Minimum valid accuracy fraction per model (default: 0.95).")
     parser.add_argument("--rescore", choices=("invalid", "all"), default="invalid",
                         help="Saved evaluations to recalculate during publish (default: invalid).")
@@ -446,6 +448,7 @@ def parse_args(argv=None):
     parser.add_argument("--independent-references", action="store_true",
                         help="Keep separate detector references during publish instead of sharing by image/question.")
     args = parser.parse_args(argv)
+    args.min_coverage = args.minimum_valid_coverage
     if args.category == "ocr":
         args.category = "text"
     args.calibration_category = args.category if args.category in LOCAL_CATEGORIES else None
@@ -494,76 +497,211 @@ def category_result_summary(records, category, expected_count):
             "payload_samples": len(payloads), "status": "PASS" if matched == len(records) else "FAILED"}
 
 
-def publish_category_history(profile, category, history_dir, *, incomplete=False, history_data=None, manifest_data=None):
-    """Publish calibration, or an explicitly unusable progress snapshot.
+def quality_valid(record, reference_model):
+    from toolbar.calibration_quality import valid_evaluation
+    return record.get("status") == "SUCCESS" and valid_evaluation(
+        record.get("evaluation") or {}, reference_model, accuracy_method_for_task(record.get("task_type")))
 
-    Category history is a raw, category-indexed collection of successful runs.
-    Recalibrating the same question replaces its contribution, not other questions.
-    Device-aware routing reads this file after selecting the local task category.
-    """
-    manifest = manifest_data if manifest_data is not None else read_json(history_dir / "calibration_manifest.json")
-    require(incomplete or manifest.get("status") == "COMPLETE", "Cannot publish incomplete calibration")
-    require(not incomplete or manifest.get("status") != "COMPLETE", "Complete calibration is not a progress snapshot")
+
+def coverage_report(records, reference_model):
+    from toolbar.calibration_quality import coverage_report as evaluation_coverage
+    method = accuracy_method_for_task(records[0].get("task_type")) if records else None
+    report = evaluation_coverage(records, reference_model, method)
+    invalid = [r for r in records if not quality_valid(r, reference_model)]
+    return {**report,
+            "reference_failed": sum((r.get("evaluation") or {}).get("reference_status") == "FAILED"
+                                    for r in invalid),
+            "invalid_images": [r.get("image") for r in invalid]}
+
+
+def inspect_saved_calibration(category, manifest, history, min_coverage, repetitions=3):
+    """Validate existing measurements without any inference or cloud calls."""
+    from toolbar.performance_summary import stage_identity
+    task_type, route, backend = LOCAL_CATEGORIES[category]
+    models = tuple(YOLO_MODELS) if backend == "ncnn" else MODELS
+    require(manifest.get("status") in {"COMPLETE", "FAILED"},
+            "Calibration is still running or has no final status")
+    require(manifest.get("category") == category and manifest.get("task_type") == task_type,
+            "Wrong calibration category or task type")
+    require(manifest.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION
+            and history.get("accuracy_schema_version") == ACCURACY_SCHEMA_VERSION,
+            "Incompatible accuracy schema")
+    env = manifest["environment"]
+    device_id, reference = env["device"]["device_id"], env["reference_model"]
+    question = manifest["question"]
+    inventory = manifest["datasets"]["calibration"]
+    names = {Path(image["path"]).name for image in inventory}
+    require(names and len(names) == len(inventory), "Missing or duplicate image basenames in inventory")
+    # Calibration IDs isolate benchmark runs from later validation/normal runs.
+    ids = manifest.get("calibration_run_ids")
+    records = history.get("pipeline_runs", [])
+    if ids is not None:
+        require(len(ids) == len(set(ids)), "Duplicate calibration run IDs in manifest")
+        selected_ids = set(ids)
+        records = [r for r in records if r.get("run_id") in selected_ids]
+        require(len(records) == len(ids), "Missing calibration run IDs")
+    require(len(records) == len(names) * len(models), "Missing or extra calibration pipeline runs")
+    require(all(r.get("run_id") for r in records)
+            and len({r["run_id"] for r in records}) == len(records), "Missing or duplicate run IDs")
+    groups = {m: [] for m in models}
+    for record in records:
+        image = record.get("image")
+        actual_route = record.get("route")
+        route_ok = (record.get("requested_route") == "CROP" and actual_route in CATEGORY_ROUTES[category]
+                    if category in CROP_CATEGORIES else actual_route == route)
+        require(record.get("status") == "SUCCESS" and record.get("device_id") == device_id
+                and record.get("question") == question and record.get("task_type") == task_type
+                and route_ok and image in names, f"Invalid pipeline run: {image}")
+        latency = (record.get("summary") or {}).get("total_latency_ms")
+        require(type(latency) in (int, float) and math.isfinite(latency) and latency >= 0,
+                f"Invalid E2E latency: {image}")
+        stage_name = "yolo_detection" if backend == "ncnn" else "smolvlm_inference"
+        local = [stage_identity(s) for s in record.get("stages", []) if s.get("stage") == stage_name]
+        require(local and all(identity == local[0] for identity in local)
+                and local[0] is not None and local[0][0] in groups and local[0][1] == backend,
+                f"Unexpected inference model: {image}")
+        if backend == "ncnn":
+            require(len(local) == 1, f"Unexpected number of YOLO calls: {image}")
+        cloud = [s for s in record.get("stages", []) if s.get("stage") == "deepseek_cloud_inference"]
+        if category in CROP_CATEGORIES and actual_route != "DETECTIONS":
+            require(len(cloud) == 1 and cloud[0].get("model") == reference,
+                    f"Unexpected cloud call: {image}")
+        else:
+            require(not cloud, f"Unexpected cloud call: {image}")
+        groups[local[0][0]].append(record)
+    reports = {}
+    filtered = {**history, "pipeline_runs": records}
+    # Check complete, identical inventories for each model before using coverage.
+    for model, runs in groups.items():
+        require(len(runs) == len(names) and {r["image"] for r in runs} == names,
+                f"Missing or duplicate images for {model}")
+        report = coverage_report(runs, reference)
+        reports[model] = {"status": "PASS" if report["coverage"] >= min_coverage else "FAILED", **report}
+        print(f"{category} {model}: {report['valid']}/{report['total']} valid evaluations "
+              f"({report['coverage']:.2%}), invalid={report['invalid']}, "
+              f"failures={report['failure_counts']}", flush=True)
+    require(all(r["coverage"] >= min_coverage for r in reports.values()),
+            f"Evaluation coverage below {min_coverage:.0%}: " + json.dumps(reports))
+    for model in models:
+        check_resource(filtered, model, device_id, manifest.get("repetitions", repetitions), question)
+    checked_history(filtered, device_id, reference, models, question=question,
+                    task_type=task_type, category=category, minimum_valid_coverage=min_coverage)
+    checked_manifest = {**manifest, "status": "COMPLETE", "model_status": reports,
+                        "min_coverage": min_coverage, "calibration_image_count": len(names),
+                        "calibration_run_ids": [r["run_id"] for r in records]}
+    if manifest["status"] == "FAILED":
+        checked_manifest["revalidated_from_status"] = "FAILED"
+    latest = max(str(r.get("recorded_at") or "") for r in records)
+    compatibility = {"device_id": device_id, "reference_model": reference,
+                     "settings": env["settings"], "models": list(models)}
+    overall_coverage = sum(r["valid"] for r in reports.values()) / sum(r["total"] for r in reports.values())
+    return (len(names), overall_coverage, latest), filtered, checked_manifest, compatibility
+
+
+def publish_category_history(profile, category, history_dir=None, *, incomplete=False,
+                             min_coverage=None, repetitions=3, history_data=None, manifest_data=None):
+    """Prefer more images, then higher overall coverage; keep the incumbent on ties."""
+    from toolbar import config
+    if min_coverage is None:
+        min_coverage = (manifest_data or {}).get("minimum_valid_coverage", config.CALIBRATION_MIN_VALID_COVERAGE)
     task_type, route, _ = LOCAL_CATEGORIES[category]
     models = tuple(YOLO_MODELS) if LOCAL_CATEGORIES[category][2] == "ncnn" else MODELS
-    require(manifest.get("task_type") == task_type or (incomplete and not manifest.get("task_type")),
-            "Wrong calibration task type")
-    question = manifest["question"]
-    require(history_dir == question_profile_dir(profile, question), "Question profile mismatch")
-    env = manifest["environment"]
-    compatibility = {"device_id": env["device"]["device_id"],
-                     "reference_model": env["reference_model"], "settings": env["settings"],
-                     "models": list(models)}
-    history = history_data if history_data is not None else read_json(history_dir / "model_profiles.json")
-    require(all(isinstance(history.get(k), list) and (incomplete or history[k])
-                for k in ("stage_profiles", "pipeline_runs")), "Missing calibration measurements")
     target = profile / "model_profiles.json"
     previous = read_json(target) if target.exists() else {}
-    if incomplete and previous and previous.get("calibration_status") != "INCOMPLETE":
-        # A failed new attempt must never replace the last usable category history.
+    if incomplete:
+        # Keep the last usable snapshot; otherwise expose progress without routing it.
+        if previous and previous.get("calibration_status") != "INCOMPLETE":
+            return target
+        require(history_dir is not None, "Progress requires a question directory")
+        manifest = read_json(history_dir / "calibration_manifest.json")
+        raw = read_json(history_dir / "model_profiles.json")
+        from toolbar.calibration_quality import atomic_json
+        atomic_json(target, {"schema_version": 1, "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
+                            "category": category, "task_type": task_type, "route": route,
+                            "calibration_status": "INCOMPLETE", "models": raw.get("models", {}),
+                            "benchmark_questions": [manifest["question"]],
+                            "question_calibrations": {manifest["question"]: {
+                                "manifest": manifest, "history": raw, "source_dir": str(history_dir)}},
+                            "calibration_progress": {"required_models": list(models),
+                                                     "model_status": manifest.get("model_status", {})},
+                            "stage_profiles": raw.get("stage_profiles", []),
+                            "pipeline_runs": raw.get("pipeline_runs", [])})
         return target
-    if previous.get("calibration_status") == "INCOMPLETE":
-        # Progress is not calibrated evidence from earlier questions.
-        previous = {}
     if previous and "category" not in previous:
-        # Keep the old single-model benchmark, but do not mix it into calibration.
         backup = profile / "legacy_model_profiles.json"
         if backup.exists():
-            require(backup.read_bytes() == target.read_bytes(), "Legacy history backup already differs; use a separate --profile-dir")
+            require(backup.read_bytes() == target.read_bytes(), "Legacy history backup already differs")
         else:
             shutil.copy2(target, backup)
         previous = {}
-    require(not previous or (previous.get("category") == category
-            and previous.get("compatibility") == compatibility),
-            "Category profile has incompatible device/model settings; use a separate --profile-dir")
-    sources = dict(previous.get("question_calibrations", {}))
-    sources[question] = {"history": history, "manifest": manifest,
-                         "source_dir": str(history_dir)}
+    if previous.get("calibration_status") == "INCOMPLETE":
+        previous = {}
+    require(not previous or previous.get("category") == category, "Wrong existing category profile")
+    expected_compat = previous.get("compatibility") if previous else None
+    # Prefer the currently published environment, or the just-calibrated environment
+    # when no usable profile exists. Never combine incompatible measurements.
+    if history_dir is not None:
+        m = manifest_data if manifest_data is not None else read_json(history_dir / "calibration_manifest.json")
+        e = m["environment"]
+        requested_compat = {"device_id": e["device"]["device_id"], "reference_model": e["reference_model"],
+                            "settings": e["settings"], "models": list(models)}
+        if manifest_data is not None:
+            require(expected_compat is None or expected_compat == requested_compat,
+                    "Category profile has incompatible device/model settings; use a separate --profile-dir")
+        if expected_compat is None:
+            expected_compat = requested_compat
+    candidates = []
+    failures = []
+    def consider(manifest, history, source_dir, on_disk):
+        try:
+            require(Path(source_dir) == question_profile_dir(profile, manifest["question"]),
+                    "Question profile mismatch")
+            rank, raw, checked, compat = inspect_saved_calibration(
+                category, manifest, history, min_coverage, repetitions)
+            require(expected_compat is None or compat == expected_compat,
+                    "Category profile has incompatible device/model settings; use a separate --profile-dir")
+            candidates.append((rank, raw, checked, compat, str(source_dir), on_disk))
+        except Exception as error:
+            failures.append(f"{source_dir}: {error}")
+            print(f"SKIP {source_dir}: {error}", file=sys.stderr, flush=True)
+    # A smaller rerun may have overwritten the raw question file; preserve the
+    # previous published snapshot as a candidate in that case.
+    for source in previous.get("question_calibrations", {}).values():
+        consider(source["manifest"], source["history"], source["source_dir"], False)
+    for path in sorted(profile.glob("*/calibration_manifest.json")):
+        try:
+            if history_dir is not None and path.parent == history_dir and history_data is not None:
+                # Rechecked/scored data from debug's offline publication workflow.
+                consider(manifest_data, history_data, path.parent, True)
+            else:
+                consider(read_json(path), read_json(path.parent / "model_profiles.json"), path.parent, True)
+        except Exception as error:
+            failures.append(f"{path}: {error}")
+            print(f"SKIP {path}: {error}", file=sys.stderr, flush=True)
+    require(candidates, "No eligible question profile; previous profile preserved. " + "; ".join(failures))
+    if expected_compat is None:
+        require(all(c[3] == candidates[0][3] for c in candidates),
+                "Multiple incompatible environments; use a separate --profile-dir")
+    rank, history, manifest, compatibility, source_dir, on_disk = max(
+        candidates, key=lambda c: (c[0][:2], not c[5], c[0][2], c[4]))
+    # An equal-size candidate must strictly improve coverage to replace the
+    # published snapshot. Do not rewrite it merely because a rerun is newer.
+    if not on_disk and len(previous.get("question_calibrations", {})) == 1:
+        print(f"Keeping {category}: {rank[0]} images/model, coverage={rank[1]:.2%}; "
+              "no eligible improvement", flush=True)
+        return target
+    question = manifest["question"]
+    sources = {question: {"history": history, "manifest": manifest, "source_dir": source_dir}}
+    print(f"Publishing {category}: {rank[0]} images/model, coverage={rank[1]:.2%}, question={question!r}, "
+          f"source={'question history' if on_disk else 'previous published snapshot'}", flush=True)
     merged = {"schema_version": 1, "category": category,
-              "calibration_status": "INCOMPLETE" if incomplete else "COMPLETE",
+              "calibration_status": "COMPLETE",
+              "calibration_image_count": rank[0],
               "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
               "task_type": task_type, "route": route,
               "compatibility": compatibility, "benchmark_questions": sorted(sources),
               "question_calibrations": sources, "models": {},
               "stage_profiles": [], "pipeline_runs": []}
-    if incomplete:
-        progress_path = Path(manifest.get("calibration_session", history_dir / "sessions/calibrate")) / "summary.json"
-        progress = read_json(progress_path) if progress_path.exists() else {}
-        from toolbar.performance_summary import stage_identity
-        statuses = {}
-        for model in models:
-            observed = [r for r in history["pipeline_runs"]
-                        if any(stage_identity(s) == (model, LOCAL_CATEGORIES[category][2])
-                               for s in r.get("stages", []))]
-            status = ("PASS" if model in progress.get("completed", [])
-                      else "NOT_VERIFIED" if observed else "NOT_RUN")
-            statuses[model] = {**manifest.get("model_status", {}).get(model, {"status": status}),
-                               "run_count": len(observed),
-                               "execution_routes": sorted({r["route"] for r in observed if r.get("route")})}
-        merged["calibration_progress"] = {"required_models": list(models),
-                                          "completed_models": progress.get("completed", []),
-                                          "model_status": statuses,
-                                          "error": progress.get("error"), "source_dir": str(history_dir)}
     seen = set()
     for q, source in sorted(sources.items()):
         raw = source["history"]
@@ -575,6 +713,16 @@ def publish_category_history(profile, category, history_dir, *, incomplete=False
                     require(run_id not in seen, f"Duplicate pipeline run ID: {run_id}")
                     seen.add(run_id)
                 merged[key].append({**record, "category": category, "calibration_question": q})
+    # Keep the prior published snapshot before replacing it. The raw question
+    # profiles are never deleted by publishing.
+    if target.exists():
+        old_bytes = target.read_bytes()
+        old_digest = hashlib.sha256(old_bytes).hexdigest()[:16]
+        backup_dir = profile / "category_profile_backups"
+        backup_dir.mkdir(exist_ok=True)
+        backup_path = backup_dir / f"model_profiles-{old_digest}.json"
+        if not backup_path.exists():
+            backup_path.write_bytes(old_bytes)
     # Atomic replacement keeps the last good category profile on failure.
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=profile, delete=False) as f:
@@ -588,12 +736,28 @@ def publish_category_history(profile, category, history_dir, *, incomplete=False
             temporary.unlink(missing_ok=True)
             raise
     try:
-        if target.exists():
-            from toolbar.calibration_quality import backup_files
-            backup_files(profile, [target])
         os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
+    if on_disk:
+        # Persist the actual successful recheck, not an unconditional COMPLETE override.
+        manifest_path = Path(source_dir) / "calibration_manifest.json"
+        from toolbar.calibration_quality import backup_files
+        backup_files(profile, [manifest_path])
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=manifest_path.parent, delete=False) as f:
+            temp_manifest = Path(f.name)
+            try:
+                json.dump(manifest, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            except BaseException:
+                temp_manifest.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(temp_manifest, manifest_path)
+        finally:
+            temp_manifest.unlink(missing_ok=True)
     return target
 
 
@@ -616,7 +780,36 @@ def run_categories(args):
         session.mkdir(parents=True, exist_ok=True)
         summary = {"category": category, "question": question, "stage": args.stage, "strategy": args.strategy}
         try:
-            # Local VLM and YOLO tasks use the same strict calibration and validation.
+            if args.stage == "publish":
+                if category not in LOCAL_CATEGORIES:
+                    summary.update(status="PASS", skipped="No local category profile to publish")
+                else:
+                    history_dir = question_profile_dir(profile, question)
+                    manifest_path = history_dir / "calibration_manifest.json"
+                    manifest = read_json(manifest_path) if manifest_path.exists() else {}
+                    calibrated = Path(manifest.get("calibration_session", history_dir / "sessions/calibrate"))
+                    if list(calibrated.glob("*_benchmark/**/results.json")):
+                        from toolbar.calibration_publication import publish_existing
+                        question_args = argparse.Namespace(**vars(args))
+                        question_args.profile_dir = profile
+                        question_args.question = question
+                        question_args.calibration_category = category
+                        require(publish_existing(question_args, sys.modules[__name__]) == 0,
+                                "Saved evaluation/publication checks failed; see sessions/publish")
+                        summary["category_history"] = str(profile / "model_profiles.json")
+                    else:
+                        require(not args.retry_invalid_references,
+                                "Reference retry requires paired benchmark results for the selected question")
+                        summary["category_history"] = str(publish_category_history(
+                            profile, category, min_coverage=args.min_coverage, repetitions=args.repetitions))
+                    published = read_json(summary["category_history"])
+                    summary.update(status="PASS", selected_questions=published["benchmark_questions"],
+                                   images_per_model=published["calibration_image_count"])
+                write_json(session / "summary.json", summary)
+                summaries[category] = summary
+                print(json.dumps(summary, ensure_ascii=False), flush=True)
+                continue
+            # Local VLM and YOLO tasks use the same calibration and validation.
             if category in LOCAL_CATEGORIES:
                 history_dir = question_profile_dir(profile, question)
                 question_args = argparse.Namespace(**vars(args))
@@ -625,15 +818,6 @@ def run_categories(args):
                 question_args.profile_dir = profile
                 question_args.expected_task = LOCAL_TASK_TYPES[category]
                 question_args.calibration_category = category
-                if args.stage == "publish":
-                    from toolbar.calibration_publication import publish_existing
-                    code = publish_existing(question_args, sys.modules[__name__])
-                    summary["status"] = "PASS" if code == 0 else "FAILED"
-                    summary["question_profile_dir"] = str(history_dir)
-                    summary["category_history"] = str(profile / "model_profiles.json")
-                    write_json(session / "summary.json", summary)
-                    summaries[category] = summary
-                    continue
                 code = run_question(question_args)
                 detail_path = history_dir / "sessions" / args.stage / "summary.json"
                 summary["detail"] = str(detail_path)
@@ -647,7 +831,8 @@ def run_categories(args):
                             profile, category, history_dir, incomplete=True))
                 require(code == 0, "Local calibration or validation failed")
                 if args.stage in {"calibrate", "all"}:
-                    summary["category_history"] = str(publish_category_history(profile, category, history_dir))
+                    summary["category_history"] = str(publish_category_history(profile, category, history_dir,
+                        min_coverage=args.min_coverage, repetitions=args.repetitions))
                 summary["status"] = "PASS"
                 write_json(session / "summary.json", summary)
                 summaries[category] = summary
@@ -721,11 +906,13 @@ def run_question(args):
         task_type = args.expected_task
         if args.stage in {"calibrate", "all"}:
             # Reset only this question's history after preflight checks pass.
-            write_json(profile_path, {"models": {}, "stage_profiles": [], "pipeline_runs": []})
+            write_json(profile_path, {"accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
+                                      "models": {}, "stage_profiles": [], "pipeline_runs": []})
             manifest = {"datasets": datasets, "environment": environment,
                         "calibration_session": str(session),
                         "accuracy_schema_version": ACCURACY_SCHEMA_VERSION,
-                        "question": args.question, "category": args.calibration_category, "status": "IN_PROGRESS"}
+                        "question": args.question, "category": args.calibration_category, "status": "IN_PROGRESS",
+                        "repetitions": args.repetitions, "min_coverage": args.minimum_valid_coverage}
             write_json(profile_dir / "calibration_manifest.json", manifest)
             summary["model_status"] = {m: {"status": "NOT_RUN"} for m in models}
             print(f"Started fresh calibration history: {profile_path}", flush=True)
@@ -757,7 +944,10 @@ def run_question(args):
                     references = {(r.get("image"), r.get("question")): r
                                   for r in read_json(baseline_path)} if baseline_path.exists() else {}
                     from toolbar.calibration_quality import coverage_report
-                    records = [associated.get(r.get("run_id"), {}) for r in results]
+                    records = [associated.get(r.get("run_id")) for r in results]
+                    require(all(r is not None for r in records)
+                            and len({r["run_id"] for r in records}) == len(results),
+                            "Missing or duplicate benchmark association")
                     quality = coverage_report(records, environment["reference_model"],
                                               accuracy_method_for_task(task_type), len(results))
                     summary.setdefault("evaluation_coverage", {})[model] = quality
@@ -770,7 +960,7 @@ def run_question(args):
                                     question=args.question, task_type=task_type, category=args.calibration_category,
                                     minimum_valid_coverage=args.minimum_valid_coverage)
                     summary["completed"].append(model)
-                    summary["model_status"][model] = {"status": "PASS"}
+                    summary["model_status"][model] = {"status": "PASS", **quality}
                 except Exception as error:
                     summary["model_status"][model] = {"status": "FAILED", "error": str(error)}
                     print(f"FAILED: {model}: {error}; continuing with remaining models.", file=sys.stderr)
@@ -786,7 +976,8 @@ def run_question(args):
                 manifest.update(status="FAILED")
                 write_json(profile_dir / "calibration_manifest.json", manifest)
                 raise RuntimeError("Calibration incomplete: " + "; ".join(f"{m}: {e}" for m, e in failures.items()))
-            manifest.update(status="COMPLETE", task_type=task_type)
+            manifest.update(status="COMPLETE", task_type=task_type,
+                            calibration_run_ids=[r["run_id"] for r in read_json(profile_path)["pipeline_runs"]])
             write_json(profile_dir / "calibration_manifest.json", manifest)
 
         elif args.stage == "validate":

@@ -46,7 +46,8 @@ class AttributeCalibrationTests(unittest.TestCase):
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"DEEPSEEK_API_KEY": "test-only"}), \
                 patch.object(validation, "preflight", return_value=environment), \
                 patch.object(validation, "check_datasets", return_value={
-                    "calibration": [{"path": "one.png"}] * 3, "evaluation": [{"path": "two.png"}] * 3}), \
+                    "calibration": [{"path": f"one{i}.png"} for i in range(3)],
+                    "evaluation": [{"path": f"two{i}.png"} for i in range(3)]}), \
                 patch.object(validation, "unload_candidates") as unload, contextlib.redirect_stdout(io.StringIO()):
             root = Path(directory) / "categories" / self.category
             root.mkdir(parents=True)
@@ -71,6 +72,8 @@ class AttributeCalibrationTests(unittest.TestCase):
                 output.mkdir(parents=True)
                 model = job.get("model", "YOLO11n")
                 records = [crop_result(model, route, self.task_type) for route in ("DETECTIONS", "CROP", "CLOUD_ANSWER")]
+                for index, record in enumerate(records):
+                    record.update(image=f"one{index}.png", question=job["question"])
                 if job["kind"] == "fixed":
                     for index, record in enumerate(records):
                         record["run_id"] = f"{len(jobs)}-{index}"

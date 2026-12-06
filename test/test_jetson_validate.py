@@ -15,32 +15,175 @@ import jetson_validate as validation
 
 
 class JetsonValidationTests(unittest.TestCase):
-    def test_category_history_accumulates_and_replaces(self):
-        with TemporaryDirectory() as directory:
-            profile = Path(directory) / "attribute_vlm"
-            def publish(q, run, device="jetson", status="COMPLETE"):
-                source = validation.question_profile_dir(profile, q)
-                source.mkdir(parents=True, exist_ok=True)
-                validation.write_json(source / "calibration_manifest.json", {
-                    "question": q, "status": status, "task_type": "ATTRIBUTE",
-                    "environment": {"device": {"device_id": device},
-                                    "reference_model": "ref", "settings": {}}})
-                validation.write_json(source / "model_profiles.json", {
-                    "models": {}, "stage_profiles": [{"question": q}],
-                    "pipeline_runs": [{"run_id": run}]})
-                return validation.publish_category_history(profile, "attribute_vlm", source)
-            target = publish("sky?", "a")
-            publish("weather?", "b")
+    def saved_calibration(self, profile, question, count, *, timestamp="2026-12-05T12:00:00Z",
+                          status="COMPLETE", device="jetson", invalid=0, missing=False):
+        category = "existence"
+        source = validation.question_profile_dir(profile, question)
+        source.mkdir(parents=True, exist_ok=True)
+        images = [f"{i:04d}.jpg" for i in range(count)]
+        schema = validation.ACCURACY_SCHEMA_VERSION
+        runs = []
+        for model in validation.YOLO_MODELS:
+            for i, name in enumerate(images):
+                if missing and i == count - 1 and model == next(iter(validation.YOLO_MODELS)):
+                    continue
+                valid = i >= invalid
+                runs.append({"run_id": f"{question}:{timestamp}:{model}:{name}",
+                             "image": name, "question": question, "device_id": device,
+                             "task_type": "EXISTENCE", "route": "DETECTIONS",
+                             "requested_route": "DETECTIONS", "status": "SUCCESS",
+                             "recorded_at": timestamp, "summary": {"total_latency_ms": 100},
+                             "stages": [{"stage": "yolo_detection", "model": model,
+                                         "inference_backend": "ncnn"}],
+                             "evaluation": {"accuracy_schema_version": schema,
+                                            "accuracy_scoring_method": "exact_agreement",
+                                            "accuracy_score": 1 if valid else None,
+                                            "evaluation_valid": valid,
+                                            "quality_profile_eligible": valid,
+                                            "reference_status": "SUCCESS",
+                                            "reference_models": ["ref"]}})
+        validation.write_json(source / "calibration_manifest.json", {
+            "question": question, "status": status, "task_type": "EXISTENCE",
+            "category": category, "accuracy_schema_version": schema,
+            "datasets": {"calibration": [{"path": name} for name in images]},
+            "environment": {"device": {"device_id": device},
+                            "reference_model": "ref", "settings": {}}})
+        validation.write_json(source / "model_profiles.json", {
+            "accuracy_schema_version": schema, "models": {},
+            "stage_profiles": [{"question": question}], "pipeline_runs": runs})
+        return source
+
+    @patch.object(validation, "checked_history")
+    @patch.object(validation, "check_resource")
+    def test_category_history_prefers_largest_then_coverage(self, resource, history):
+        with TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            profile = Path(directory) / "existence"
+            small = self.saved_calibration(profile, "person?", 2)
+            target = validation.publish_category_history(profile, "existence", small)
+            original = target.read_bytes()
+            big = self.saved_calibration(profile, "car?", 4)
+            validation.publish_category_history(profile, "existence", big)
             data = validation.read_json(target)
-            self.assertEqual(data["benchmark_questions"], ["sky?", "weather?"])
-            self.assertEqual(len(data["stage_profiles"]), 2)
-            publish("sky?", "c")
-            self.assertEqual({r["run_id"] for r in validation.read_json(target)["pipeline_runs"]}, {"b", "c"})
-            before = target.read_bytes()
-            for kwargs in ({"device": "other"}, {"status": "IN_PROGRESS"}):
-                with self.assertRaises(RuntimeError):
-                    publish("new?", "d", **kwargs)
-                self.assertEqual(target.read_bytes(), before)
+            self.assertEqual(data["benchmark_questions"], ["car?"])
+            self.assertEqual(data["calibration_image_count"], 4)
+            self.assertEqual(len(data["pipeline_runs"]), 4 * len(validation.YOLO_MODELS))
+            self.assertTrue(any(p.read_bytes() == original for p in
+                                (profile / "category_profile_backups").glob("*.json")))
+            # A smaller rerun of the same question must not overwrite the large snapshot.
+            self.saved_calibration(profile, "car?", 1, timestamp="2026-12-05T13:00:00Z")
+            validation.publish_category_history(profile, "existence", big)
+            self.assertEqual(validation.read_json(target)["calibration_image_count"], 4)
+            newer = self.saved_calibration(profile, "dog?", 4, timestamp="2026-12-05T14:00:00Z")
+            validation.publish_category_history(profile, "existence", newer)
+            self.assertEqual(validation.read_json(target)["benchmark_questions"], ["car?"])
+            self.assertTrue((small / "model_profiles.json").exists())
+
+    @patch.object(validation, "checked_history")
+    @patch.object(validation, "check_resource")
+    def test_same_size_replaces_only_for_strictly_higher_coverage(self, resource, history):
+        with TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            profile = Path(directory) / "existence"
+            source = self.saved_calibration(profile, "person?", 20, invalid=1)
+            target = validation.publish_category_history(profile, "existence", source)
+            old = target.read_bytes()
+            for invalid, timestamp in ((2, "2026-12-05T13:00:00Z"),
+                                       (1, "2026-12-05T14:00:00Z")):
+                # Includes a newer rerun of the same question.
+                self.saved_calibration(profile, "person?", 20, invalid=invalid, timestamp=timestamp)
+                validation.publish_category_history(profile, "existence", source)
+                self.assertEqual(target.read_bytes(), old)
+            better = self.saved_calibration(profile, "dog?", 20, invalid=0,
+                                            timestamp="2026-12-05T15:00:00Z")
+            validation.publish_category_history(profile, "existence", better)
+            self.assertEqual(validation.read_json(target)["benchmark_questions"], ["dog?"])
+            improved = target.read_bytes()
+            smaller = self.saved_calibration(profile, "cat?", 19)
+            validation.publish_category_history(profile, "existence", smaller)
+            self.assertEqual(target.read_bytes(), improved)
+            larger = self.saved_calibration(profile, "car?", 30, invalid=1)
+            validation.publish_category_history(profile, "existence", larger)
+            self.assertEqual(validation.read_json(target)["calibration_image_count"], 30)
+
+    @patch.object(validation, "checked_history")
+    @patch.object(validation, "check_resource")
+    def test_publish_skips_incomplete_incompatible_and_low_coverage(self, resource, history):
+        with TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            profile = Path(directory) / "existence"
+            good = self.saved_calibration(profile, "person?", 2)
+            target = validation.publish_category_history(profile, "existence", good)
+            for question, kwargs in (("running?", {"status": "IN_PROGRESS"}),
+                                     ("other device?", {"device": "other"}),
+                                     ("missing?", {"missing": True}),
+                                     ("low coverage?", {"invalid": 2})):
+                self.saved_calibration(profile, question, 5, **kwargs)
+                validation.publish_category_history(profile, "existence", min_coverage=0.90)
+                self.assertEqual(validation.read_json(target)["benchmark_questions"], ["person?"])
+
+    @patch.object(validation, "checked_history")
+    @patch.object(validation, "check_resource")
+    def test_publish_rechecks_failed_history_without_inference(self, resource, history):
+        with TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                patch.object(validation, "run_worker") as worker, \
+                patch.object(validation, "preflight") as preflight, \
+                patch.object(validation, "unload_candidates") as unload:
+            profile = Path(directory) / "categories" / "existence"
+            source = self.saved_calibration(profile, "person?", 10, status="FAILED", invalid=1)
+            raw = (source / "model_profiles.json").read_bytes()
+            args = ["--stage", "publish", "--category", "existence", "--profile-dir", directory]
+            self.assertEqual(validation.main(args), 1)
+            self.assertFalse((profile / "model_profiles.json").exists())
+            self.assertEqual(validation.main(args + ["--min-coverage", "0.90"]), 0)
+            published = validation.read_json(profile / "model_profiles.json")
+            self.assertEqual(published["calibration_image_count"], 10)
+            self.assertEqual(len(published["pipeline_runs"]), 10 * len(validation.YOLO_MODELS))
+            self.assertEqual(sum(not r["evaluation"]["evaluation_valid"]
+                                 for r in published["pipeline_runs"]), len(validation.YOLO_MODELS))
+            self.assertEqual((source / "model_profiles.json").read_bytes(), raw)
+            self.assertEqual(validation.read_json(source / "calibration_manifest.json")["status"], "COMPLETE")
+            worker.assert_not_called()
+            preflight.assert_not_called()
+            unload.assert_not_called()
+
+    def test_coverage_defaults_to_95_percent_and_both_flags_override_it(self):
+        self.assertEqual(validation.parse_args([]).minimum_valid_coverage, 0.95)
+        self.assertEqual(validation.parse_args([]).min_coverage, 0.95)
+        for flag in ("--minimum-valid-coverage", "--min-coverage"):
+            args = validation.parse_args([flag, "0.98"])
+            self.assertEqual(args.minimum_valid_coverage, 0.98)
+            self.assertEqual(args.min_coverage, 0.98)
+        with patch("toolbar.config.CALIBRATION_MIN_VALID_COVERAGE", 0.99):
+            self.assertEqual(validation.parse_args([]).min_coverage, 0.99)
+
+    @patch.object(validation, "checked_history")
+    @patch.object(validation, "check_resource")
+    def test_each_model_must_meet_coverage_even_when_overall_coverage_passes(self, resource, history):
+        with TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            profile = Path(directory) / "existence"
+            source = self.saved_calibration(profile, "person?", 20)
+            target = validation.publish_category_history(profile, "existence", source)
+            original = target.read_bytes()
+            candidate = self.saved_calibration(profile, "car?", 40)
+            raw_path = candidate / "model_profiles.json"
+            raw = validation.read_json(raw_path)
+            # 117/120 overall passes 95%, but the first model's 37/40 does not.
+            for record in raw["pipeline_runs"][:3]:
+                record["evaluation"].update(evaluation_valid=False, accuracy_score=None)
+            validation.write_json(raw_path, raw)
+            validation.publish_category_history(profile, "existence", candidate)
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual(validation.read_json(candidate / "calibration_manifest.json")["status"], "COMPLETE")
+            # A staged offline rescore must not silently accept a new environment.
+            manifest = validation.read_json(candidate / "calibration_manifest.json")
+            manifest["environment"]["settings"] = {"changed": True}
+            with self.assertRaisesRegex(RuntimeError, "incompatible device/model settings"):
+                validation.publish_category_history(profile, "existence", candidate,
+                                                    history_data=raw, manifest_data=manifest)
+            self.assertEqual(target.read_bytes(), original)
 
     def test_category_defaults(self):
         for category, question in validation.CATEGORY_QUESTIONS.items():
@@ -350,7 +493,8 @@ class JetsonValidationTests(unittest.TestCase):
                     record['run_id'] = job['model']
                     record['runtime_metrics'][1]['model'] = job['model']
                     history['pipeline_runs'].append({
-                        'run_id': job['model'], 'status': 'SUCCESS', 'evaluation': {
+                        'run_id': job['model'], 'status': 'SUCCESS', 'task_type': 'TEXT',
+                        'image': record['image'], 'evaluation': {
                             'accuracy_schema_version': 2, 'accuracy_score': 1.0, 'evaluation_valid': True,
                             'accuracy_scoring_method': 'word_f1',
                             'quality_profile_eligible': True, 'reference_status': 'SUCCESS',
