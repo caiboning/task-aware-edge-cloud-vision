@@ -17,6 +17,11 @@ import sys
 
 CATEGORIES = ('existence', 'counting', 'listing', 'attribute_vlm',
               'attribute_yolo', 'text', 'text_yolo', 'cloud')
+CATEGORY_TITLES = {
+    'existence': 'Existence', 'counting': 'Counting', 'listing': 'Listing',
+    'attribute_vlm': 'Attribute (VLM)', 'attribute_yolo': 'Attribute (YOLO)',
+    'text': 'OCR (VLM)', 'text_yolo': 'OCR (YOLO)', 'cloud': 'Cloud',
+}
 METHODS = {'EXISTENCE': 'exact_agreement', 'COUNT': 'exact_agreement',
            'LIST': 'jaccard', 'ATTRIBUTE': 'exact_agreement', 'TEXT': 'word_f1'}
 STAGES = {'qwen_classification': 'Qwen classifier', 'yolo_detection': 'YOLO',
@@ -44,14 +49,18 @@ def model_name(value):
 
 
 def candidate(run):
-    # Actual model identities, not the configured default or legacy SmolVLM alias.
-    names = []
-    for s in run.get('stages', []):
-        if s.get('stage') in ('yolo_detection', 'smolvlm_inference', 'deepseek_cloud_inference'):
-            name = model_name(s.get('model') or s.get('model_path'))
-            if name not in names:
-                names.append(name)
-    return (' + '.join(names) if names else 'Unknown model', run.get('route', 'UNKNOWN'))
+    # Group by the actual local model, irrespective of fallback route.
+    # Keep cloud-only runs separate; never attribute them to a local model.
+    local, cloud = [], []
+    for stage in run.get('stages', []):
+        kind = stage.get('stage')
+        if kind not in ('yolo_detection', 'smolvlm_inference', 'deepseek_cloud_inference'):
+            continue
+        name = model_name(stage.get('model') or stage.get('model_path'))
+        names = cloud if kind == 'deepseek_cloud_inference' else local
+        if name not in names:
+            names.append(name)
+    return (' + '.join(local or cloud) if local or cloud else 'Unknown model', 'ALL_ROUTES')
 
 
 def natural_key(value):
@@ -113,6 +122,7 @@ def summarize(runs, reference):
              if full and all(p is not None for p in breakdowns) else None)
     scores = [s for r in runs if (s := valid_score(r, reference)) is not None]
     return {'runs': len(runs), 'images': len({r.get('image') for r in runs if r.get('image')}),
+            'route_counts': json.dumps(dict(sorted(Counter(r.get('route', 'UNKNOWN') for r in runs).items()))),
             'latency_n': len(totals), 'mean_ms': mean(totals) if totals else None,
             'p95_ms': p95(totals), 'parts': parts, 'accuracy_n': len(scores),
             'accuracy': mean(scores) if scores else None, 'coverage': len(scores)/len(runs)}
@@ -173,87 +183,127 @@ def setup_plot():
 
 
 def save_chart(plt, fig, directory, name):
-    fig.tight_layout(rect=(0, .06, 1, .95))
+    fig.tight_layout()
     fig.savefig(directory / (name + '.png'), dpi=200, bbox_inches='tight')
     plt.close(fig)
 
 
 def chart_set(plt, directory, category, question, device, stats, memory, reference, status, method, local_models):
     directory.mkdir(parents=True, exist_ok=True)
-    labels = [name.replace(' + ', '\n+ ') + '\n[' + route + ']' for name, route in stats]
+    category_title = CATEGORY_TITLES.get(category, category.replace('_', ' ').title())
+    def display_model(name):
+        return re.sub(r'qwen3-vl:(\d+)b-instruct', r'Qwen3-VL \1B', name, flags=re.I)
+    multiple_routes = len({route for _, route in stats}) > 1
+    labels = [display_model(name).replace(' + ', '\n+ ') + ('\n[' + route + ']' if multiple_routes else '')
+              for name, route in stats]
     values = list(stats.values())
     xs = list(range(len(values)))
-    width = max(8, len(xs) * 1.7)
-    title = f'{category} | {device} | {status}\n{question}'
-    fig, ax = plt.subplots(figsize=(width, 5.4))
-    bottom = [0.] * len(xs)
+    # Horizontal stacked latency in milliseconds; labels show each stage's share.
+    # Use a shared time axis so differences in total latency remain visible.
+    from matplotlib.ticker import MaxNLocator
+    fig, ax = plt.subplots(figsize=(12, max(3.8, 1.05 * len(xs) + 2.4)))
+    fig.subplots_adjust(left=.23, right=.76, top=.86, bottom=.24)
+    fig.suptitle(category_title, fontsize=14, fontweight='bold', y=.97)
+    left = [0.] * len(xs)
+    small = [[] for _ in xs]
+    short_names = {'Qwen classifier': 'Qwen', 'YOLO': 'YOLO', 'VLM': 'VLM',
+                   'Cloud': 'Cloud', 'Crop / OCR': 'Crop/OCR',
+                   'Routing / answer': 'Routing', 'Other / overhead': 'Other'}
+    sums = [sum(v['parts'].values()) if v['parts'] else 0 for v in values]
+    max_time = max(sums, default=0) or 1.0
+    axis_max = max_time * 1.04
     for part, color in zip(PARTS, COLORS):
-        heights = [(v['parts'] or {}).get(part, 0)/1000 for v in values]
-        if any(heights):
-            ax.bar(xs, heights, bottom=bottom, label=part, color=color, width=.65)
-        bottom = [b+h for b,h in zip(bottom, heights)]
+        durations = [v['parts'][part] if v['parts'] else 0 for v in values]
+        shares = [100 * duration / total if total > 0 else 0
+                  for duration, total in zip(durations, sums)]
+        if any(durations):
+            ax.barh(xs, durations, left=left, height=.58, color=color, label=part,
+                    edgecolor='white', linewidth=.5)
+        for i, (duration, share) in enumerate(zip(durations, shares)):
+            if duration >= .07 * axis_max:
+                ink = 'white' if part in ('Qwen classifier', 'VLM', 'Cloud') else '#20252b'
+                ax.text(left[i] + duration/2, i, f'{share:.1f}%', ha='center',
+                        va='center', color=ink, fontsize=9, weight='medium')
+            elif share > 0:
+                pct = '<0.1%' if share < .05 else f'{share:.1f}%'
+                small[i].append(f'{short_names[part]} {pct}')
+        left = [l + duration for l, duration in zip(left, durations)]
     for i, v in enumerate(values):
-        if v['mean_ms'] is None:
-            ax.text(i, 0, 'N/A', ha='center', va='bottom')
-        elif v['parts'] is None:
-            ax.bar(i, v['mean_ms']/1000, color='#c0c0c0', hatch='//', width=.65,
-                   label='Total only' if not any(u['parts'] is None and u['mean_ms'] is not None for u in values[:i]) else '_nolegend_')
-        if v['p95_ms'] is not None:
-            ax.scatter(i, v['p95_ms']/1000, marker='D', color='#232323', s=35, zorder=5,
-                       label='P95 E2E' if not any(u['p95_ms'] is not None for u in values[:i]) else '_nolegend_')
-            ax.annotate(f"mean {v['mean_ms']/1000:.2f}s\nP95 {v['p95_ms']/1000:.2f}s",
-                        (i,max(v['mean_ms'],v['p95_ms'])/1000), xytext=(0,7), textcoords='offset points', ha='center', fontsize=9)
-    ax.set_xticks(xs, labels); ax.set_ylabel('End-to-end latency (s)'); ax.set_ylim(bottom=0)
-    ax.margins(y=.28); ax.grid(axis='y', alpha=.2); ax.set_axisbelow(True)
-    if ax.get_legend_handles_labels()[0]: ax.legend(loc='upper center', bbox_to_anchor=(.5,-.22), ncol=3, fontsize=9)
-    fig.suptitle(title + '\nMean E2E latency by execution stage')
-    fig.text(.01,.01,'Successful non-reused classification runs only. Other includes uninstrumented overhead; reference evaluation is not an execution stage.',fontsize=8, wrap=True)
-    save_chart(plt, fig, directory, 'end_to_end_latency')
+        if sums[i] <= 0:
+            ax.text(axis_max/2, i, 'Breakdown N/A', ha='center', va='center', color='#555555')
+        elif small[i]:
+            ax.text(axis_max*1.02, i, '\n'.join(small[i]), va='center', ha='left', fontsize=8, clip_on=False)
+    ax.set_yticks(xs, labels)
+    ax.invert_yaxis()
+    ax.set_xlim(0, axis_max)
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+    ax.set_xlabel('Mean end-to-end latency (ms)')
+    ax.set_axisbelow(True)
+    ax.grid(axis='x', alpha=.18)
+    if ax.get_legend_handles_labels()[0]:
+        fig.legend(*ax.get_legend_handles_labels(), loc='lower center',
+                   bbox_to_anchor=(.5, .035), ncol=4, fontsize=9, frameon=False)
+    fig.savefig(directory / 'end_to_end_latency.png', dpi=200, bbox_inches='tight')
+    plt.close(fig)
 
-    fig, ax = plt.subplots(figsize=(width, 4.8))
-    for i,v in enumerate(values):
-        if v['accuracy'] is not None:
-            score=v['accuracy']*100
-            ax.bar(i, score, color='#319e89', width=.65)
-            ax.text(i, score+2, f"{score:.2f}%", ha='center', fontsize=9)
-        else:
-            ax.text(i, 3, 'N/A\n(no valid score)', ha='center', fontsize=9)
-    ax.set_xticks(xs, labels); ax.set_ylabel('Mean task accuracy (%)'); ax.set_ylim(0,115)
-    ax.set_yticks(range(0,101,20)); ax.grid(axis='y',alpha=.2); ax.set_axisbelow(True)
-    fig.suptitle(title + f'\nAccuracy ({method}) vs {reference}')
-    fig.text(.01,.01,'Valid schema-v2 scores only. Zero is a valid score; failed evaluations are excluded. Agreement with cloud reference, not labeled ground truth.',fontsize=8, wrap=True)
-    save_chart(plt, fig, directory, 'accuracy')
-
-    # Resource measurements are model-specific, not end-to-end pipeline peaks.
+    # One grouped bar chart with shared model positions and two Y axes.
+    # Only cold resource maxima are plotted, consistently across YOLO and VLM.
+    # A route with exactly one measured local model can use its resource peak;
+    # do not sum independent resource peaks for a multi-model pipeline.
     local_names = []
     for name, _ in stats:
         for m in name.split(' + '):
-            if m not in local_names and (m in local_models or m in memory): local_names.append(m)
+            if m not in local_names and (m in local_models or m in memory):
+                local_names.append(m)
     for m in memory:
-        if m not in local_names: local_names.append(m)
-    fig, ax = plt.subplots(figsize=(max(8,len(local_names)*1.6),4.8))
-    if local_names:
-        for i,m in enumerate(local_names):
-            for j,state in enumerate(('cold','warm')):
-                observations=memory.get(m,{}).get(state,[]); x=i+(-.19 if j==0 else .19)
-                if observations:
-                    peak=max(observations); avg=mean(observations)
-                    ax.bar(x,peak,width=.34,color=('#4777b2','#e39a38')[j],label=state.capitalize()+' max' if not any(memory.get(k,{}).get(state) for k in local_names[:i]) else '_nolegend_')
-                    ax.scatter(x,avg,marker='D',color='#242424',s=24,zorder=5,label='Mean' if not any(memory.get(k,{}).get(t) for k in local_names[:i] for t in ('cold','warm')) and (j==0 or not memory.get(m,{}).get('cold')) else '_nolegend_')
-                    ax.annotate(f'{peak:,.0f}\nn={len(observations)}',(x,peak),xytext=(0,5),textcoords='offset points',ha='center',fontsize=8)
-                else: ax.text(x,0,'N/A',ha='center',va='bottom',fontsize=8)
-        ax.set_xticks(range(len(local_names)),local_names,rotation=12 if len(local_names)>3 else 0)
-        ax.margins(y=.25); ax.set_ylim(bottom=0)
-        if ax.get_legend_handles_labels()[0]: ax.legend(loc='upper left')
-    else:
-        ax.text(.5,.5,'No local resource measurements available',ha='center',transform=ax.transAxes);ax.set_xticks([])
-    ax.set_ylabel('Additional system RAM (MiB)');ax.grid(axis='y',alpha=.2);ax.set_axisbelow(True)
-    fig.suptitle(title+'\nMeasured peak additional system RAM by model')
-    fig.text(.01,.01,'Separate resource benchmarks (not total pipeline memory or weight size). N/A = not measured. Qwen classifier memory shown only when recorded.',fontsize=8,wrap=True)
-    save_chart(plt,fig,directory,'memory')
+        if m not in local_names:
+            local_names.append(m)
+
+    peaks = []
+    for name, _ in stats:
+        local = [m for m in name.split(' + ') if m in local_models or m in memory]
+        observations = memory.get(local[0], {}).get('cold', []) if len(local) == 1 else []
+        peaks.append(max(observations) if observations else None)
+
+    fig, mem_ax = plt.subplots(figsize=(max(7.2, len(xs)*1.65 + 1.8), 4.9))
+    acc_ax = mem_ax.twinx()
+    width = .34
+    memory_color, accuracy_color = '#4777b2', '#319e89'
+    mem_ax.bar([i-width/2 for i,p in enumerate(peaks) if p is not None],
+               [p for p in peaks if p is not None], width=width,
+               color=memory_color, label='Peak Memory')
+    acc_ax.bar([i+width/2 for i,v in enumerate(values) if v['accuracy'] is not None],
+               [100*v['accuracy'] for v in values if v['accuracy'] is not None],
+               width=width, color=accuracy_color, label='Accuracy')
+    # Missing measurements are not zero-valued bars.
+    for i, (peak, v) in enumerate(zip(peaks, values)):
+        if peak is None:
+            mem_ax.annotate('N/A', (i-width/2, 0), xytext=(0, 4),
+                            textcoords='offset points', ha='center', fontsize=8)
+        if v['accuracy'] is None:
+            acc_ax.annotate('N/A', (i+width/2, 0), xytext=(0, 4),
+                            textcoords='offset points', ha='center', fontsize=8)
+    mem_ax.set_xticks(xs, labels)
+    mem_ax.set_xlim(-.65, len(xs)-.35)
+    mem_ax.set_ylabel('Peak Memory (MiB)', color=memory_color)
+    mem_ax.tick_params(axis='y', labelcolor=memory_color)
+    mem_ax.set_ylim(0, max([p for p in peaks if p is not None] + [1])*1.18)
+    acc_ax.set_ylabel('Accuracy (%)', color=accuracy_color)
+    acc_ax.tick_params(axis='y', labelcolor=accuracy_color)
+    acc_ax.spines['right'].set_visible(True)
+    acc_ax.set_ylim(0,100)
+    acc_ax.set_yticks(range(0,101,20))
+    mem_ax.set_axisbelow(True)
+    mem_ax.grid(axis='y', alpha=.18)
+    handles, legend_labels = mem_ax.get_legend_handles_labels()
+    h, l = acc_ax.get_legend_handles_labels()
+    mem_ax.legend(handles+h, legend_labels+l, loc='lower center',
+                  bbox_to_anchor=(.5, 1.02), ncol=2, frameon=False)
+    fig.suptitle(category_title, fontsize=14, fontweight='bold')
+    save_chart(plt, fig, directory, 'memory_accuracy')
 
     with (directory/'summary.csv').open('w',newline='',encoding='utf-8') as f:
-        fields=['model_path','route','images','runs','latency_n','mean_ms','p95_ms','accuracy_n','accuracy','coverage']+list(PARTS)
+        fields=['model_path','route','route_counts','images','runs','latency_n','mean_ms','p95_ms','accuracy_n','accuracy','coverage']+list(PARTS)
         writer=csv.DictWriter(f,fieldnames=fields);writer.writeheader()
         for (model,route),v in stats.items():
             writer.writerow({'model_path':model,'route':route,**{k:x for k,x in v.items() if k!='parts'},**(v['parts'] or {})})
