@@ -1139,9 +1139,7 @@ def draw_family_subplots(plt, output_dir, family_rows, target, xscale):
 # Category Processing
 # ============================================================
 
-def draw_latency(plt, directory, category, stats):
-    directory.mkdir(parents=True, exist_ok=True)
-    category_title = CATEGORY_TITLES.get(category, category.replace('_', ' ').title())
+def draw_latency_axis(ax, stats):
     def display_model(name):
         return re.sub(r'qwen3-vl:(\d+)b-instruct', r'Qwen3-VL \1B', name, flags=re.I)
     multiple_routes = len({route for _, route in stats}) > 1
@@ -1152,9 +1150,6 @@ def draw_latency(plt, directory, category, stats):
     # Horizontal stacked latency in milliseconds; labels show each stage's share.
     # Use a shared time axis so differences in total latency remain visible.
     from matplotlib.ticker import MaxNLocator
-    fig, ax = plt.subplots(figsize=(12, max(3.8, 1.05 * len(xs) + 2.4)))
-    fig.subplots_adjust(left=.23, right=.76, top=.86, bottom=.24)
-    fig.suptitle(f"{category_title} -- End-to-End Latency Breakdown", fontsize=14, fontweight='bold', y=.97)
     left = [0.] * len(xs)
     small = [[] for _ in xs]
     short_names = {'Qwen classifier': 'Qwen', 'YOLO': 'YOLO', 'VLM': 'VLM',
@@ -1191,11 +1186,89 @@ def draw_latency(plt, directory, category, stats):
     ax.set_xlabel('Mean end-to-end latency (ms)')
     ax.set_axisbelow(True)
     ax.grid(axis='x', alpha=.18)
+
+
+def draw_latency(plt, directory, category, stats):
+    directory.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(12, max(3.8, 1.05 * len(stats) + 2.4)))
+    fig.subplots_adjust(left=.23, right=.76, top=.86, bottom=.24)
+    fig.suptitle(f"{CATEGORY_TITLES.get(category, category)} -- End-to-End Latency Breakdown", fontsize=14, fontweight="bold", y=.97)
+    draw_latency_axis(ax, stats)
     if ax.get_legend_handles_labels()[0]:
         fig.legend(*ax.get_legend_handles_labels(), loc='lower center',
                    bbox_to_anchor=(.5, .035), ncol=4, fontsize=9, frameon=False)
     fig.savefig(directory / 'end_to_end_latency.png', dpi=200, bbox_inches='tight')
     plt.close(fig)
+
+
+
+def draw_family_latency(plt, output_dir, panels):
+    """YOLO uses a three-column grid at full panel size; VLM remains vertical."""
+    from matplotlib.patches import Patch
+    count = 0
+    for family, categories in (("YOLO", ("existence", "counting", "listing", "attribute_yolo", "text_yolo")),
+                               ("VLM", ("attribute_vlm", "text"))):
+        rows = [(c, question, device, stats) for c in categories
+                for question, device, stats in panels.get(c, []) if stats]
+        if not rows:
+            continue
+        if family == "YOLO":
+            # Match the Payload–Accuracy grid, without shrinking the original
+            # 12-inch-wide standalone latency panels or their fonts.
+            cols = min(3, len(rows))
+            nrows = math.ceil(len(rows) / cols)
+            cell_width = 12.0
+            cell_height = max(max(3.8, 1.05 * len(stats) + 2.4)
+                              for _, _, _, stats in rows)
+            # Preserve the original axes dimensions, but remove redundant cell margins.
+            axis_width = .53 * cell_width
+            axis_height = .62 * cell_height
+            left_margin, right_margin = 1.0, 1.65
+            horizontal_gap, vertical_gap = 1.85, 1.05
+            bottom_margin, top_margin = 1.15, 1.05
+            total_width = left_margin + cols * axis_width + (cols - 1) * horizontal_gap + right_margin
+            total_height = bottom_margin + nrows * axis_height + (nrows - 1) * vertical_gap + top_margin
+            fig = plt.figure(figsize=(total_width, total_height))
+            axes = []
+            for i, (_, _, _, stats) in enumerate(rows):
+                r, c = divmod(i, cols)
+                panel_height = max(3.8, 1.05 * len(stats) + 2.4)
+                height = .62 * panel_height
+                bottom = bottom_margin + (nrows-r-1)*(axis_height+vertical_gap) + axis_height-height
+                axes.append(fig.add_axes([(left_margin+c*(axis_width+horizontal_gap))/total_width,
+                                          bottom/total_height,
+                                          axis_width/total_width,
+                                          height/total_height]))
+        else:
+            heights = [max(3.1, .85 * len(stats) + 1.3) for _, _, _, stats in rows]
+            total_height = sum(heights) + 2.5
+            fig, grid = plt.subplots(len(rows), 1, figsize=(12, total_height),
+                                     squeeze=False, gridspec_kw={'height_ratios': heights})
+            fig.subplots_adjust(left=.23, right=.76, top=1-1.0/total_height,
+                                bottom=1.65/total_height, hspace=.60)
+            axes = list(grid.flat)
+        fig.suptitle(f"{family} -- End-to-End Latency Breakdown", fontsize=17,
+                     fontweight='bold', y=1-.15/total_height)
+        used = set()
+        for ax, (category, question, device, stats) in zip(axes, rows):
+            title = CATEGORY_TITLES[category]
+            if sum(c == category for c, *_ in rows) > 1:
+                title += f" | {question} ({device})"
+            ax.set_title(title, fontsize=13, color=QUESTION_COLORS[category], pad=9)
+            draw_latency_axis(ax, stats)
+            used.update(ax.get_legend_handles_labels()[1])
+        if used:
+            fig.legend(handles=[Patch(facecolor=color, label=part) for part,color in zip(PARTS,COLORS) if part in used],
+                       loc='lower center', bbox_to_anchor=(.5,.15/total_height), ncol=4,
+                       fontsize=9, frameon=False)
+        dest = output_dir / family.lower()
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / 'end_to_end_latency.png'
+        fig.savefig(path, dpi=200, bbox_inches=None if family == 'YOLO' else 'tight', facecolor='white')
+        plt.close(fig)
+        print(f'Diagram: {path}')
+        count += 1
+    return count
 
 
 def latency_summary(runs):
@@ -1230,6 +1303,7 @@ def plot_category(
     xscale,
     include_incomplete=False,
     family_points=None,
+    latency_panels=None,
 ):
 
     data = json.loads(
@@ -1352,6 +1426,8 @@ def plot_category(
 
         latency_stats = {k: latency_summary(model_groups[k]) for k in sorted(model_groups, key=lambda k: (natural_key(k[0]), k[1]))}
         draw_latency(plt, directory, category, latency_stats)
+        if latency_panels is not None:
+            latency_panels[category].append((question, device, latency_stats))
         write_latency_csv(directory, latency_stats)
         diagrams += 1
 
@@ -1616,6 +1692,7 @@ def main():
     diagram_count = 0
     errors = 0
     family_points = defaultdict(list)
+    latency_panels = defaultdict(list)
 
     for category in categories:
 
@@ -1651,6 +1728,7 @@ def main():
                     args.include_incomplete
                 ),
                 family_points=family_points,
+                latency_panels=latency_panels,
             )
 
             diagram_count += count
@@ -1667,6 +1745,12 @@ def main():
             )
 
             errors += 1
+
+    try:
+        diagram_count += draw_family_latency(plt, args.output_dir, latency_panels)
+    except Exception as error:
+        print(f"ERROR family latency diagram: {error}", file=sys.stderr)
+        errors += 1
 
     # Export aggregate CSVs for each family, and draw question-type subplots separately for YOLO and VLM.
     for family in ("YOLO", "VLM", "Cloud", "Other"):

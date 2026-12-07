@@ -1,14 +1,32 @@
-# Task-Aware Edge-Cloud Vision - Python dependencies
-# Use a compatible Python version (Python 3.11 recommended).
+# Task-Aware Edge-Cloud Vision: Python dependencies, not a version lockfile.
+# See README.md for platform-specific setup, model downloads, and Ollama.
+# On Jetson, install compatible torch/torchvision builds for your platform first.
+
+# Image processing and local OCR validation (OpenCV DNN)
 Pillow
 numpy
 opencv-python
+
+# YOLO inference and NCNN export
+torch
+torchvision
 ultralytics
+ncnn
+
+# Local Qwen question classifier and GGUF metadata
 llama-cpp-python
+gguf
+
+# Local VLM client and cloud reference client
+# The Ollama server is installed separately from the Python client.
 ollama
 openai
 python-dotenv
-gguf
-psutil
-ncnn
+
+# Model downloads, device profiles, and YOLO metadata
 huggingface_hub
+psutil
+PyYAML
+
+# Router confusion matrices and calibration result diagrams
+matplotlib
