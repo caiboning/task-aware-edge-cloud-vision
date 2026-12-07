@@ -1,0 +1,3 @@
+model,paired_images,mean_latency_ms,speedup_vs_direct_cloud,Qwen classifier,YOLO,VLM,Cloud,Crop / OCR,Routing / answer,Other / overhead
+Direct Cloud,108,4415.218148148148,1.0,,,,,,,
+Routed Cloud,108,6144.657592592593,0.7185458394737422,1933.7828148148149,0.0,0.0,4204.919435185185,0.0,0.4288888888888889,5.526453703703733

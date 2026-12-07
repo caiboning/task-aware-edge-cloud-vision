@@ -1,2 +1,0 @@
-model_path,route,runs,route_counts,latency_n,mean_ms,p95_ms,Qwen classifier,YOLO,VLM,Cloud,Crop / OCR,Routing / answer,Other / overhead
-deepseek-flash,ALL_ROUTES,168,"{""CLOUD_ANSWER"": 168}",168,6083.294047619048,8251.87,1961.1625833333333,0.0,0.0,4114.560809523809,0.0,0.538875,7.031779761904806
