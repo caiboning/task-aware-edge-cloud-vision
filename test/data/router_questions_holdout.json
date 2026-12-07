@@ -1,0 +1,338 @@
+{
+  "schema_version": 1,
+  "title": "Frozen prompt-revision holdout: 36 new questions",
+  "language": "en",
+  "annotation_source": "Assistant-authored labels fixed before the prompt revision and heldout predictions.",
+  "scope": "One semantic request and its initial route; no visual inference or device selection.",
+  "annotation_notes": [
+    "These questions must not be copied into the classifier prompt.",
+    "Use the same expected route policy as router_questions.json.",
+    "Compare old and final prompts on this unchanged set; do not tune the final prompt to heldout failures."
+  ],
+  "cases": [
+    {
+      "id": "holdout_existence_01",
+      "question": "Would you say a zebra is present?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "zebra",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_existence_02",
+      "question": "Is there any handwriting here?",
+      "expected_category": "existence",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "handwriting",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_existence_03",
+      "question": "Is a microwave visible anywhere?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "microwave",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_existence_04",
+      "question": "Can a suitcase be spotted?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "suitcase",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_existence_05",
+      "question": "Does this photo contain a guitar?",
+      "expected_category": "existence",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "guitar",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_existence_06",
+      "question": "Are there dogs in this scene, yes or no?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "dog",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_counting_01",
+      "question": "Give the number of benches in view.",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "bench",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_counting_02",
+      "question": "How many motorcycles appear in this shot?",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "motorcycle",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_counting_03",
+      "question": "Count the handwritten characters on the page.",
+      "expected_category": "counting",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "characters",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_counting_04",
+      "question": "Is the total three chairs or four?",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "chair",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_counting_05",
+      "question": "What is the count of suitcases?",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "suitcase",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_counting_06",
+      "question": "How many lamps are visible in the room?",
+      "expected_category": "counting",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "lamp",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_listing_01",
+      "question": "Tell me the names of the things shown in the photo.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_listing_02",
+      "question": "Give an inventory of everything visible.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_listing_03",
+      "question": "Which object categories occur in this photograph?",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_listing_04",
+      "question": "What items can be identified here without giving their quantities?",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_listing_05",
+      "question": "Which gardening tools are shown?",
+      "expected_category": "listing",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "gardening tools",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_listing_06",
+      "question": "Name the species of flowers visible in this scene.",
+      "expected_category": "listing",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "flowers",
+      "expected_attribute": null,
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_attribute_01",
+      "question": "Describe the color of the motorcycle's fuel tank.",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "motorcycle",
+      "expected_attribute": "color",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_attribute_02",
+      "question": "What material does the bench appear to be made of?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "bench",
+      "expected_attribute": "material",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_attribute_03",
+      "question": "How does the suitcase look?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "suitcase",
+      "expected_attribute": "appearance",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_attribute_04",
+      "question": "Is the refrigerator white or silver?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "refrigerator",
+      "expected_attribute": "color",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_attribute_05",
+      "question": "Describe the pattern of the wallpaper.",
+      "expected_category": "attribute",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "wallpaper",
+      "expected_attribute": "pattern",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_attribute_06",
+      "question": "What shape is the guitar?",
+      "expected_category": "attribute",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "guitar",
+      "expected_attribute": "shape",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_ocr_01",
+      "question": "Read the message visible on the television.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "tv",
+      "expected_attribute": "text",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_ocr_02",
+      "question": "Write out the words on the shopping bag.",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "shopping bag",
+      "expected_attribute": "text",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_ocr_03",
+      "question": "Copy the text printed on the chair.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "chair",
+      "expected_attribute": "text",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_ocr_04",
+      "question": "If a laptop can be seen, transcribe its screen text.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "laptop",
+      "expected_attribute": "text",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_ocr_05",
+      "question": "Extract the handwriting from this page.",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "page",
+      "expected_attribute": "text",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_ocr_06",
+      "question": "What words are visible across this photograph?",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "image",
+      "expected_attribute": "text",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_complex_01",
+      "question": "What activity is the horse engaged in?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "horse",
+      "expected_attribute": "action",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_complex_02",
+      "question": "Is the cyclist turning left?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "person",
+      "expected_attribute": "action",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_complex_03",
+      "question": "Is the suitcase beside the bench?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "suitcase",
+      "expected_attribute": "spatial_relationship",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_complex_04",
+      "question": "Which chair is farther from the doorway?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "chair",
+      "expected_attribute": "spatial_relationship",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_complex_05",
+      "question": "Does it seem foggy outdoors?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "image",
+      "expected_attribute": "weather",
+      "variant": "unseen_wording"
+    },
+    {
+      "id": "holdout_complex_06",
+      "question": "Why could the dog be looking at the door?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "dog",
+      "expected_attribute": "reasoning",
+      "variant": "unseen_wording"
+    }
+  ]
+}

@@ -1,9 +1,0 @@
-model,state,samples,mean_mib,max_mib
-qwen3-vl:2b-instruct,cold,3,3467.55078125,3488.4453125
-qwen3-vl:2b-instruct,warm,0,,
-qwen3-vl:4b-instruct,cold,3,5035.088541666667,5065.5390625
-qwen3-vl:4b-instruct,warm,0,,
-qwen3-vl:8b-instruct,cold,3,7647.77734375,7673.9453125
-qwen3-vl:8b-instruct,warm,0,,
-qwen3-vl:32b-instruct,cold,3,22701.592447916668,22711.40625
-qwen3-vl:32b-instruct,warm,0,,

@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Plot published category profiles, without inference or modifying source JSON.
+"""Generate latency breakdown and relative payload–accuracy diagrams from published calibration profiles. Run in the project repository; uses its existing decision accuracy implementation."""
 
-Run from the repository root: python plot_result_diagram.py --all
-Dependencies: Python 3.9+, matplotlib.  Output: result_diagram/<category>/.
-"""
 import argparse
-from collections import Counter, defaultdict
 import csv
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
-from statistics import mean
 import sys
+
+from collections import Counter, defaultdict
+from pathlib import Path
+from statistics import mean
 
 CATEGORIES = ('existence', 'counting', 'listing', 'attribute_vlm',
               'attribute_yolo', 'text', 'text_yolo', 'cloud')
@@ -67,24 +65,6 @@ def natural_key(value):
     return tuple(int(x) if x.isdigit() else x.lower() for x in re.split(r'(\d+)', value))
 
 
-def valid_score(run, reference):
-    e = run.get('evaluation') or {}
-    score = e.get('accuracy_score')
-    method = METHODS.get(run.get('task_type'))
-    if (method is not None and run.get('status') == 'SUCCESS'
-            and e.get('accuracy_schema_version') == 2
-            and e.get('accuracy_scoring_method') == method
-            and e.get('evaluation_valid') is True
-            and e.get('quality_profile_eligible') is True
-            and e.get('reference_status') == 'SUCCESS'
-            and e.get('accuracy_recalculation_required') is not True
-            and e.get('automatic_agreement') is not True
-            and e.get('reference_models') == [reference]
-            and number(score) and score <= 1):
-        return score
-    return None
-
-
 def p95(values):
     return sorted(values)[math.ceil(.95 * len(values)) - 1] if values else None
 
@@ -112,83 +92,6 @@ def latency_parts(run):
     return parts
 
 
-def summarize(runs, reference):
-    full = [r for r in runs if r.get('status') == 'SUCCESS' and r.get('classification_reused') is False
-            and number((r.get('summary') or {}).get('total_latency_ms'))]
-    totals = [r['summary']['total_latency_ms'] for r in full]
-    breakdowns = [latency_parts(r) for r in full]
-    # Use the same requests for the stacked mean as for total mean/P95.
-    parts = ({k: mean(p[k] for p in breakdowns) for k in PARTS}
-             if full and all(p is not None for p in breakdowns) else None)
-    scores = [s for r in runs if (s := valid_score(r, reference)) is not None]
-    # Plotting convention only: successful cloud-assisted requests use 100%.
-    def cloud_success(r):
-        return r.get('status') == 'SUCCESS' and any(
-            st.get('stage') == 'deepseek_cloud_inference' for st in r.get('stages', []))
-    display_scores = [score for r in runs
-                      if (score := (1.0 if cloud_success(r) else valid_score(r, reference))) is not None]
-    payload_fields = ('static_payload_bytes', 'runtime_payload_bytes', 'network_payload_bytes')
-    payload_peaks = {}
-    for field in payload_fields:
-        observed = [r['payload_metrics'][field] for r in full
-                    if isinstance(r.get('payload_metrics'), dict)
-                    and number(r['payload_metrics'].get(field))]
-        payload_peaks['peak_' + field] = max(observed) if observed else None
-        payload_peaks[field + '_samples'] = len(observed)
-    return {**payload_peaks, 'runs': len(runs), 'images': len({r.get('image') for r in runs if r.get('image')}),
-            'route_counts': json.dumps(dict(sorted(Counter(r.get('route', 'UNKNOWN') for r in runs).items()))),
-            'latency_n': len(totals), 'mean_ms': mean(totals) if totals else None,
-            'p95_ms': p95(totals), 'parts': parts, 'accuracy_n': len(scores),
-            'accuracy': mean(scores) if scores else None, 'coverage': len(scores)/len(runs),
-            'display_accuracy': mean(display_scores) if display_scores else None,
-            'display_accuracy_n': len(display_scores), 'cloud_assumed_n': sum(cloud_success(r) for r in runs)}
-
-
-def memory_observation(records):
-    if not records or any(r is None for r in records):
-        return None
-    before = records[0].get('system_available_before_bytes')
-    minima = [r.get('system_available_min_bytes') for r in records]
-    if not all(number(v) for v in [before, *minima]):
-        return None
-    if not any((r.get('system_memory_intermediate_sample_count') or 0) > 0 for r in records):
-        return None
-    # Peak additional system RAM across the window, not sum of stage peaks.
-    return max(0, before - min(minima)) / (1024**2)
-
-
-def memory_profiles(stages, device, question):
-    groups = defaultdict(list)
-    for s in stages:
-        if s.get('device_id') != device or s.get('question') != question:
-            continue
-        if s.get('system_memory_scope') != 'system_available_ram':
-            continue
-        if all(s.get(k) for k in ('model', 'inference_backend', 'benchmark_id')):
-            groups[(model_name(s['model']), s['inference_backend'], s['benchmark_id'])].append(s)
-    out = defaultdict(lambda: defaultdict(list))
-    for (model, backend, _), records in groups.items():
-        def one(stage, phase=None):
-            matches = [s for s in records if s.get('stage') == stage and s.get('phase') == phase]
-            return matches[0] if len(matches) == 1 else None
-        def add(state, *window):
-            v = memory_observation(window)
-            if v is not None:
-                out[model][state].append(v)
-        if backend == 'ncnn':
-            add('cold', one('yolo_constructor'), one('yolo_detection_resources', 'first_prediction'))
-            add('warm', one('yolo_detection_resources', 'subsequent_prediction'))
-        elif backend == 'ollama':
-            r = one('smolvlm_resources')
-            state = {'not_loaded': 'cold', 'loaded': 'warm'}.get((r or {}).get('model_residency_before'))
-            if state:
-                add(state, r)
-        elif backend == 'llama.cpp':
-            add('cold', one('qwen_model_loading'), one('qwen_classification_resources'))
-            add('warm', one('qwen_classification_resources'))
-    return out
-
-
 def setup_plot():
     import matplotlib
     matplotlib.use('Agg')  # Works on a headless Jetson over SSH.
@@ -198,13 +101,1045 @@ def setup_plot():
     return plt
 
 
-def save_chart(plt, fig, directory, name):
-    fig.tight_layout()
-    fig.savefig(directory / (name + '.png'), dpi=200, bbox_inches='tight')
+
+
+
+# ============================================================
+# Configuration
+# ============================================================
+
+MIB = 1024 ** 2
+
+DEFAULT_PROFILE_DIR = (
+    ROOT / "outputs" / "jetson_calibration"
+)
+
+DEFAULT_OUTPUT_DIR = (
+    ROOT / "result_diagram"
+)
+
+MODEL_COLORS = {
+    "YOLO": "#4777B2",
+    "VLM": "#E3A447",
+    "Cloud": "#319E89",
+    "Other": "#8494A2",
+}
+
+QUESTION_COLORS = dict(zip(CATEGORIES, ("#4477AA", "#EE7733", "#228833", "#AA3377", "#AA3377", "#0099AA", "#0099AA", "#777777")))
+CATEGORY_ALIASES = {
+    "ocr": ("text",),
+    "yolo": ("existence", "counting", "listing"),
+    "vlm": ("attribute_vlm", "text"),
+    "all": CATEGORIES,
+}
+
+ACCURACY_LABELS = {
+    "word_f1": "Stored Word-level F1",
+    "jaccard": "Jaccard Similarity",
+    "exact_agreement": "Exact Agreement",
+}
+
+
+# ============================================================
+# Model Identification
+# ============================================================
+
+def display_model_name(name):
+
+    name = re.sub(
+        r"qwen3-vl:(\d+)b-instruct",
+        r"Qwen3-VL \1B",
+        name,
+        flags=re.I,
+    )
+
+    return name
+
+
+def model_family(runs):
+
+    stages = {
+        stage.get("stage")
+        for run in runs
+        for stage in run.get("stages", [])
+    }
+
+    if "smolvlm_inference" in stages:
+        return "VLM"
+
+    if "yolo_detection" in stages:
+        return "YOLO"
+
+    if "deepseek_cloud_inference" in stages:
+        return "Cloud"
+
+    return "Other"
+
+
+def uses_cloud(run):
+
+    return any(
+        stage.get("stage") == "deepseek_cloud_inference"
+        for stage in run.get("stages", [])
+    )
+
+
+# ============================================================
+# Accuracy Measurement
+# ============================================================
+
+def valid_accuracy(run, reference):
+
+    evaluation = run.get("evaluation") or {}
+
+    task = run.get("task_type")
+
+    method = METHODS.get(task)
+
+    if method is None:
+        return None
+
+    if run.get("status") != "SUCCESS":
+        return None
+
+    if evaluation.get("accuracy_schema_version") != 2:
+        return None
+
+    if evaluation.get("accuracy_scoring_method") != method:
+        return None
+
+    if evaluation.get("evaluation_valid") is not True:
+        return None
+
+    if evaluation.get("quality_profile_eligible") is not True:
+        return None
+
+    if evaluation.get("reference_status") != "SUCCESS":
+        return None
+
+    if evaluation.get("accuracy_recalculation_required") is True:
+        return None
+
+    if evaluation.get("automatic_agreement") is True:
+        return None
+
+    if not reference:
+        return None
+
+    if evaluation.get("reference_models") != [reference]:
+        return None
+
+    # Plot the stored original score, not the decision-only validated F1.
+    score = evaluation.get("accuracy_score")
+
+    if not number(score):
+        return None
+
+    if score > 1:
+        return None
+
+    # Valid zero-score samples are retained.
+
+    return float(score)
+
+
+# ============================================================
+# Payload Measurement
+# ============================================================
+
+def valid_payload(run):
+
+    if run.get("status") != "SUCCESS":
+        return None
+
+    payload = run.get("payload_metrics")
+
+    if not isinstance(payload, dict):
+        return None
+
+    if payload.get("measurement_complete") is not True:
+        return None
+
+    fields = (
+        "static_payload_bytes",
+        "runtime_payload_bytes",
+        "network_payload_bytes",
+        "total_payload_bytes",
+    )
+
+    if any(
+        not number(payload.get(field))
+        for field in fields
+    ):
+        return None
+
+    return {
+        field: float(payload[field])
+        for field in fields
+    }
+
+
+# ============================================================
+# Reference Model
+# ============================================================
+
+def resolve_reference(data):
+
+    reference = (
+        data.get("compatibility") or {}
+    ).get("reference_model")
+
+    if reference:
+        return reference
+
+    references = {
+        reference
+        for run in data.get("pipeline_runs", [])
+        for reference in (
+            run.get("evaluation") or {}
+        ).get("reference_models", [])
+        if reference
+    }
+
+    if len(references) == 1:
+        return next(iter(references))
+
+    return None
+
+
+# ============================================================
+# Calibration Record Grouping
+# ============================================================
+
+def group_records(data):
+
+    runs = data.get("pipeline_runs", [])
+
+    run_ids = Counter(
+        run.get("run_id")
+        for run in runs
+    )
+
+    groups = defaultdict(list)
+
+    for run in runs:
+
+        run_id = run.get("run_id")
+
+        if not run_id:
+            continue
+
+        if run_ids[run_id] != 1:
+            continue
+
+        device = run.get("device_id")
+        question = run.get("question")
+        task = run.get("task_type")
+
+        if not device or not question or not task:
+            continue
+
+        if run.get("task_types") != [task]:
+            continue
+
+        groups[
+            (device, question, task)
+        ].append(run)
+
+    return groups
+
+
+def group_models(records):
+
+    groups = defaultdict(list)
+
+    for run in records:
+
+        model, route = candidate(run)
+
+        if model == "Unknown model":
+            continue
+
+        groups[(model, route)].append(run)
+
+    return groups
+
+
+# ============================================================
+# Model Statistics
+# ============================================================
+
+def summarize_model(
+    model,
+    route,
+    runs,
+    reference,
+    target,
+):
+
+    accuracy_scores = []
+    payload_records = []
+
+    paired_accuracy = []
+    paired_payloads = []
+
+    cloud_runs = 0
+    reused_classification_runs = 0
+
+    for run in runs:
+
+        if uses_cloud(run):
+            cloud_runs += 1
+
+        if run.get("classification_reused") is True:
+            reused_classification_runs += 1
+
+        score = valid_accuracy(
+            run,
+            reference,
+        )
+
+        payload = valid_payload(run)
+
+        if score is not None:
+            accuracy_scores.append(score)
+
+        if payload is not None:
+            payload_records.append(payload)
+
+        # Use the same sample population for both axes.
+        # Missing payloads and invalid stored scores
+        # must not be replaced with zero.
+
+        if score is not None and payload is not None:
+
+            paired_accuracy.append(score)
+
+            paired_payloads.append(payload)
+
+    def average_payload(field):
+
+        if not paired_payloads:
+            return None
+
+        return mean(
+            payload[field]
+            for payload in paired_payloads
+        )
+
+    accuracy = (
+        mean(paired_accuracy)
+        if paired_accuracy
+        else None
+    )
+
+    static_bytes = average_payload(
+        "static_payload_bytes"
+    )
+
+    runtime_bytes = average_payload(
+        "runtime_payload_bytes"
+    )
+
+    network_bytes = average_payload(
+        "network_payload_bytes"
+    )
+
+    total_bytes = average_payload(
+        "total_payload_bytes"
+    )
+
+    total_mib = (
+        total_bytes / MIB
+        if total_bytes is not None
+        else None
+    )
+
+    accuracy_percent = (
+        accuracy * 100
+        if accuracy is not None
+        else None
+    )
+
+    meets_target = (
+        accuracy >= target
+        if accuracy is not None
+        and target is not None
+        else None
+    )
+
+    family = model_family(runs)
+
+    return {
+        "model": model,
+
+        "display_model": display_model_name(model),
+
+        "model_family": family,
+
+        "route": route,
+
+        "total_runs": len(runs),
+
+        "successful_runs": sum(
+            run.get("status") == "SUCCESS"
+            for run in runs
+        ),
+
+        "accuracy_samples": len(
+            accuracy_scores
+        ),
+
+        "payload_samples": len(
+            payload_records
+        ),
+
+        "paired_samples": len(
+            paired_accuracy
+        ),
+
+        "paired_coverage_percent": (
+            len(paired_accuracy)
+            / len(runs)
+            * 100
+            if runs
+            else None
+        ),
+
+        "cloud_runs": cloud_runs,
+
+        "classification_reused_runs": (
+            reused_classification_runs
+        ),
+
+        "accuracy_percent": accuracy_percent,
+
+        "all_valid_accuracy_percent": (
+            mean(accuracy_scores) * 100
+            if accuracy_scores
+            else None
+        ),
+
+        "average_static_payload_bytes": static_bytes,
+
+        "average_runtime_payload_bytes": runtime_bytes,
+
+        "average_network_payload_bytes": network_bytes,
+
+        "average_total_payload_bytes": total_bytes,
+
+        "average_total_payload_mib": total_mib,
+
+        "accuracy_target_percent": (
+            target * 100
+            if target is not None
+            else None
+        ),
+
+        "meets_accuracy_target": meets_target,
+
+        "plottable": (
+            accuracy_percent is not None
+            and total_mib is not None
+        ),
+    }
+
+
+# ============================================================
+# CSV Output
+# ============================================================
+
+def write_csv(
+    directory,
+    category,
+    device,
+    question,
+    task,
+    reference,
+    statistics,
+):
+
+    output_path = (
+        directory / "payload_accuracy.csv"
+    )
+
+    fields = [
+        "category",
+        "device",
+        "question",
+        "task",
+        "reference_model",
+        "accuracy_method",
+        "model",
+        "display_model",
+        "model_family",
+        "route",
+        "total_runs",
+        "successful_runs",
+        "accuracy_samples",
+        "payload_samples",
+        "paired_samples",
+        "paired_coverage_percent",
+        "cloud_runs",
+        "classification_reused_runs",
+        "accuracy_percent",
+        "all_valid_accuracy_percent",
+        "average_static_payload_bytes",
+        "average_runtime_payload_bytes",
+        "average_network_payload_bytes",
+        "average_total_payload_bytes",
+        "average_total_payload_mib",
+        "accuracy_target_percent",
+        "meets_accuracy_target",
+        "plottable",
+    ]
+
+    with output_path.open(
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
+        writer = csv.DictWriter(
+            file,
+            fieldnames=fields,
+        )
+
+        writer.writeheader()
+
+        for row in statistics:
+
+            writer.writerow({
+                "category": category,
+                "device": device,
+                "question": question,
+                "task": task,
+                "reference_model": reference,
+                "accuracy_method": (
+                    ACCURACY_LABELS.get(
+                        METHODS.get(task),
+                        "Unavailable",
+                    )
+                ),
+                **row,
+            })
+
+    return output_path
+
+
+# ============================================================
+# Scatter Label Placement
+# ============================================================
+
+def place_labels(fig, ax, points):
+    """Place labels in display coordinates, avoiding other labels and all markers."""
+    from matplotlib.transforms import Bbox
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    bounds = ax.get_window_extent(renderer)
+    positions = [ax.transData.transform((p['average_total_payload_mib'], p['accuracy_percent'])) for p in points]
+    radius = max(12, (10+5*(max(Counter(tuple(p) for p in positions).values(), default=1)-1))/2+3) * fig.dpi / 72
+    occupied = [Bbox.from_extents(x-radius, y-radius, x+radius, y+radius) for x,y in positions]
+    annotations = []
+    # Try nearby placements first, then progressively wider offsets.
+    offsets = [(0,18),(0,-18),(24,18),(-24,18),(24,-18),(-24,-18)]
+    offsets += [(dx,dy) for r in (35,55,80,110,150,200,250) for dx,dy in ((0,r),(0,-r),(r,0),(-r,0),(r,r),(-r,r),(r,-r),(-r,-r))]
+    for point in points:
+        xy = (point['average_total_payload_mib'], point['accuracy_percent'])
+        for dx,dy in offsets:
+            ann = ax.annotate(point['display_model'], xy=xy, xytext=(dx,dy),
+                textcoords='offset points', ha='center', va='center', fontsize=11,
+                color=QUESTION_COLORS.get(point.get('category'), '#202020'), zorder=10, annotation_clip=False)
+            box = ann.get_window_extent(renderer).expanded(1.10, 1.25)
+            if (bounds.contains(box.x0, box.y0) and bounds.contains(box.x1, box.y1)
+                    and not any(box.overlaps(other) for other in occupied)):
+                occupied.append(box)
+                annotations.append(ann)
+                break
+            ann.remove()
+        else:
+            # Use a separate legend for dense or exactly coincident points.
+            for ann in annotations:
+                ann.remove()
+            from matplotlib.lines import Line2D
+            handles = []
+            coincident = defaultdict(list)
+            for p in points:
+                coincident[(p['average_total_payload_mib'], p['accuracy_percent'])].append(p)
+            for i,(xy, members) in enumerate(coincident.items(), 1):
+                marker = '$'+str(i)+'$'
+                color = QUESTION_COLORS[members[0]['category']] if 'category' in members[0] else MODEL_COLORS.get(members[0]['model_family'], MODEL_COLORS['Other'])
+                ax.scatter(*xy, marker=marker, s=80, color='white', zorder=12)
+                handles.append(Line2D([], [], marker=marker, linestyle='none', color=color,
+                                      markersize=10, label=' / '.join(p['display_model'] + (' (' + CATEGORY_TITLES[p['category']] + ')' if 'category' in p else '') for p in members)))
+            ax.legend(handles=handles, loc='upper left', bbox_to_anchor=(1.02,1),
+                      frameon=False, fontsize=9)
+            return
+    # Draw leader lines for more distant labels, beneath text and markers.
+    for ann in annotations:
+        dx,dy = ann.get_position()
+        if abs(dx)>24 or abs(dy)>24:
+            ax.annotate('', xy=ann.xy, xytext=(dx,dy), textcoords='offset points',
+                        arrowprops={'arrowstyle':'-', 'color':'#888888', 'lw':.7}, zorder=3)
+
+
+# ============================================================
+# Payload–Accuracy Trade-off Diagram
+# ============================================================
+
+def draw_diagram(
+    plt,
+    directory,
+    category,
+    task,
+    statistics,
+    target,
+    xscale,
+):
+
+    from matplotlib.ticker import (
+        PercentFormatter,
+        MaxNLocator,
+        FuncFormatter,
+    )
+
+    points = [
+        row
+        for row in statistics
+        if row["plottable"]
+    ]
+
+    if not points:
+
+        print(
+            f"SKIP diagram {category}: "
+            "no paired valid accuracy and payload samples"
+        )
+
+        return False
+
+    points.sort(
+        key=lambda row: (
+            row["average_total_payload_mib"],
+            row["accuracy_percent"],
+        )
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(13, 8.5),
+    )
+
+    fig.patch.set_facecolor("white")
+    ax.set_facecolor("white")
+
+    fig.subplots_adjust(
+        left=0.14,
+        right=0.94,
+        top=0.84,
+        bottom=0.25,
+    )
+
+    # --------------------------------------------------------
+    # Title
+    # --------------------------------------------------------
+
+    fig.suptitle(
+        f"{CATEGORY_TITLES.get(category, category)} -- Payload–Accuracy Trade-off",
+        fontsize=17,
+        fontweight="bold",
+        y=0.96,
+    )
+
+    category_title = CATEGORY_TITLES.get(
+        category,
+        category,
+    )
+
+    accuracy_label = ACCURACY_LABELS.get(
+        METHODS.get(task),
+        "Accuracy",
+    )
+
+    # --------------------------------------------------------
+    # Scatter Points
+    # --------------------------------------------------------
+
+    coincident_counts = Counter((p["average_total_payload_mib"], p["accuracy_percent"]) for p in points)
+    seen_positions = Counter()
+    for point in points:
+
+        x = point[
+            "average_total_payload_mib"
+        ]
+
+        y = point[
+            "accuracy_percent"
+        ]
+
+        color = QUESTION_COLORS.get(point.get("category"), MODEL_COLORS.get(point["model_family"], MODEL_COLORS["Other"]))
+
+        xy = (x, y)
+        seen_positions[xy] += 1
+        rank = seen_positions[xy]
+        if rank == 1:
+            ax.scatter(x, y, s=100, color=color, edgecolors="white", linewidths=.8, zorder=5)
+        else:
+            ax.scatter(x, y, s=(10 + 5*(rank-1))**2, facecolors="none", edgecolors=color, linewidths=1.5, zorder=5)
+
+
+    # --------------------------------------------------------
+    # X Axis
+    # --------------------------------------------------------
+
+    x_values = [
+        point["average_total_payload_mib"]
+        for point in points
+    ]
+
+    x_min, x_max = min(x_values), max(x_values)
+    if xscale == 'log':
+        if x_min <= 0:
+            raise ValueError('Logarithmic payload axis requires positive payload values. Use --xscale linear.')
+        ax.set_xscale('log')
+        lo, hi = math.log(x_min), math.log(x_max)
+        span = hi-lo if hi>lo else 0.2
+        lower, upper = math.exp(lo-.25*span), math.exp(hi+.25*span)
+        mid = math.sqrt(x_min*x_max)
+    else:
+        span = x_max-x_min if x_max>x_min else max(abs(x_max)*.02, .001)
+        lower, upper = max(0, x_min-.25*span), x_max+.25*span
+        mid = (x_min+x_max)/2
+    ax.set_xlim(lower, upper)
+    if x_min == x_max:
+        ax.set_xticks([x_min], ['Medium'])
+    else:
+        ax.set_xticks([x_min, mid, x_max], ['Low', 'Medium', 'High'])
+    from matplotlib.ticker import NullLocator, NullFormatter
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    x_label = 'Relative Payload' + (' (log scale)' if xscale == 'log' else '')
+
+    ax.set_xlabel(
+        x_label,
+        fontsize=15,
+        labelpad=15,
+    )
+
+    # --------------------------------------------------------
+    # Y Axis
+    # --------------------------------------------------------
+
+    y_values = [
+        point["accuracy_percent"]
+        for point in points
+    ]
+
+    if target is not None:
+
+        y_values.append(
+            target * 100
+        )
+
+    y_min = max(
+        0,
+        int((min(y_values) - 10) // 10) * 10,
+    )
+
+    ax.set_ylim(
+        y_min,
+        108,
+    )
+
+    ax.set_yticks(
+        range(y_min, 101, 10)
+    )
+
+    ax.yaxis.set_major_formatter(
+        PercentFormatter(
+            xmax=100,
+            decimals=0,
+        )
+    )
+
+    ax.set_ylabel(
+        "Accuracy",
+        fontsize=15,
+        labelpad=12,
+    )
+
+    # --------------------------------------------------------
+    # Accuracy Constraint
+    # --------------------------------------------------------
+
+    if target is not None:
+
+        target_percent = (
+            target * 100
+        )
+
+        ax.axhline(
+            y=target_percent,
+            color="#319E89",
+            linestyle=(0, (5, 4)),
+            linewidth=1.8,
+            zorder=2,
+        )
+
+        ax.text(
+            0.98,
+            1.015,
+            f"Accuracy target ({target_percent:g}%)",
+            transform=ax.transAxes,
+            ha="right",
+            va="bottom",
+            color="#319E89",
+            fontsize=12,
+        )
+
+    # --------------------------------------------------------
+    # Grid and Axis Style
+    # --------------------------------------------------------
+
+    ax.set_axisbelow(True)
+
+    ax.grid(
+        axis="y",
+        color="#DDDDDD",
+        linewidth=1.0,
+        alpha=0.85,
+    )
+
+    ax.grid(
+        axis="x",
+        visible=False,
+    )
+
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    for side in ("left", "bottom"):
+
+        ax.spines[side].set_color(
+            "#888888"
+        )
+
+        ax.spines[side].set_linewidth(
+            1.3
+        )
+
+    ax.tick_params(
+        axis="both",
+        labelsize=12,
+        length=0,
+        pad=8,
+    )
+
+    # --------------------------------------------------------
+    # Model Labels
+    # --------------------------------------------------------
+
+    place_labels(
+        fig,
+        ax,
+        points,
+    )
+
+    from matplotlib.lines import Line2D
+    cats = [c for c in CATEGORIES if any(p.get("category") == c for p in points)]
+    if cats:
+        fig.legend(handles=[Line2D([], [], marker="o", linestyle="none", color=QUESTION_COLORS[c], label=CATEGORY_TITLES[c], markersize=8) for c in cats], loc="upper center", bbox_to_anchor=(.53,.91), ncol=min(5,len(cats)), frameon=False, fontsize=10)
+
+    # --------------------------------------------------------
+    # Measurement Notes
+    # --------------------------------------------------------
+
+    notes = [
+        "Low / Medium / High are relative to this model-family chart, not fixed thresholds.",
+        "Payload = observable static + runtime + network bytes.",
+        "Accuracy uses stored accuracy_score (OCR is not necessarily validated F1).",
+    ]
+
+    if any(
+        point["cloud_runs"] > 0
+        for point in points
+    ):
+
+        notes.append(
+            "Cloud internal model and inference costs are excluded."
+        )
+
+    if any(
+        point["classification_reused_runs"] > 0
+        for point in points
+    ):
+
+        notes.append(
+            "Some comparison runs reuse question classification."
+        )
+
+    if target is None:
+
+        notes.append(
+            "No minimum accuracy constraint configured."
+        )
+
+    fig.text(
+        0.5,
+        0.035,
+        "\n".join(notes),
+        ha="center",
+        va="bottom",
+        fontsize=8,
+        color="#666666",
+        linespacing=1.4,
+    )
+
+    # --------------------------------------------------------
+    # Save Diagram
+    # --------------------------------------------------------
+
+    output_path = (
+        directory / "payload_accuracy.png"
+    )
+
+    fig.savefig(
+        output_path,
+        dpi=300,
+        bbox_inches="tight",
+        facecolor="white",
+    )
+
     plt.close(fig)
 
+    print(
+        f"Diagram: {output_path}"
+    )
 
-def chart_set(plt, directory, category, question, device, stats, memory, reference, status, method, local_models):
+    return True
+
+
+
+
+def _draw_tradeoff_axis(fig, ax, category, task, points, target, xscale, show_legend=True):
+
+    from matplotlib.ticker import PercentFormatter
+    if not points:
+        ax.text(0.5, 0.5, 'No plottable data', transform=ax.transAxes, ha='center', va='center', color='#555555')
+        ax.set_axis_off()
+        return []
+
+    points = sorted(points, key=lambda row: (row["average_total_payload_mib"], row["accuracy_percent"]))
+
+    category_title = CATEGORY_TITLES.get(category, category)
+
+    coincident_counts = Counter((p["average_total_payload_mib"], p["accuracy_percent"]) for p in points)
+    seen_positions = Counter()
+    for point in points:
+        x = point["average_total_payload_mib"]
+        y = point["accuracy_percent"]
+        color = QUESTION_COLORS.get(point.get("category"), MODEL_COLORS.get(point["model_family"], MODEL_COLORS["Other"]))
+        xy = (x, y)
+        seen_positions[xy] += 1
+        rank = seen_positions[xy]
+        if rank == 1:
+            ax.scatter(x, y, s=100, color=color, edgecolors='white', linewidths=.8, zorder=5)
+        else:
+            ax.scatter(x, y, s=(10 + 5*(rank-1))**2, facecolors='none', edgecolors=color, linewidths=1.5, zorder=5)
+
+    x_values = [point["average_total_payload_mib"] for point in points]
+    x_min, x_max = min(x_values), max(x_values)
+    if xscale == 'log':
+        if x_min <= 0:
+            raise ValueError('Logarithmic payload axis requires positive payload values. Use --xscale linear.')
+        ax.set_xscale('log')
+        lo, hi = math.log(x_min), math.log(x_max)
+        span = hi-lo if hi>lo else 0.2
+        lower, upper = math.exp(lo-.25*span), math.exp(hi+.25*span)
+        mid = math.sqrt(x_min*x_max)
+    else:
+        span = x_max-x_min if x_max>x_min else max(abs(x_max)*.02, .001)
+        lower, upper = max(0, x_min-.25*span), x_max+.25*span
+        mid = (x_min+x_max)/2
+    ax.set_xlim(lower, upper)
+    if x_min == x_max:
+        ax.set_xticks([x_min], ['Medium'])
+    else:
+        ax.set_xticks([x_min, mid, x_max], ['Low', 'Medium', 'High'])
+    from matplotlib.ticker import NullLocator, NullFormatter
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    x_label = 'Relative Payload' + (' (log scale)' if xscale == 'log' else '')
+    ax.set_xlabel(x_label, fontsize=13, labelpad=12)
+
+    y_values = [point['accuracy_percent'] for point in points]
+    if target is not None:
+        y_values.append(target * 100)
+    y_min = max(0, int((min(y_values) - 10) // 10) * 10)
+    ax.set_ylim(y_min, 108)
+    ax.set_yticks(range(y_min, 101, 10))
+    ax.yaxis.set_major_formatter(PercentFormatter(xmax=100, decimals=0))
+    ax.set_ylabel('Accuracy', fontsize=13, labelpad=10)
+
+    if target is not None:
+        target_percent = target * 100
+        ax.axhline(y=target_percent, color='#319E89', linestyle=(0,(5,4)), linewidth=1.8, zorder=2)
+        ax.text(0.98, 1.015, f'Accuracy target ({target_percent:g}%)', transform=ax.transAxes, ha='right', va='bottom', color='#319E89', fontsize=10)
+
+    ax.set_axisbelow(True)
+    ax.grid(axis='y', color='#DDDDDD', linewidth=1.0, alpha=0.85)
+    ax.grid(axis='x', visible=False)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    for side in ('left', 'bottom'):
+        ax.spines[side].set_color('#888888')
+        ax.spines[side].set_linewidth(1.3)
+    ax.tick_params(axis='both', labelsize=11, length=0, pad=8)
+    ax.set_title(category_title, fontsize=14, fontweight='bold', pad=10)
+
+    place_labels(fig, ax, points)
+
+    if show_legend:
+        from matplotlib.lines import Line2D
+        cats = [c for c in CATEGORIES if any(p.get('category') == c for p in points)]
+        if cats:
+            return [Line2D([], [], marker='o', linestyle='none', color=QUESTION_COLORS[c], label=CATEGORY_TITLES[c], markersize=8) for c in cats]
+    return []
+
+
+def draw_family_subplots(plt, output_dir, family_rows, target, xscale):
+    count = 0
+    for family, rows in family_rows:
+        if not rows:
+            continue
+        categories = [c for c in CATEGORIES if any(r['category'] == c for r in rows)]
+        n = len(categories)
+        cols = min(3, n) if family == 'YOLO' else min(2, n)
+        nrows = math.ceil(n / cols)
+        fig, axes = plt.subplots(nrows, cols, figsize=(5.8*cols, 4.8*nrows+1.0), squeeze=False)
+        fig.patch.set_facecolor('white')
+        fig.subplots_adjust(left=.08, right=.94, top=1-.85/(4.8*nrows+1), bottom=.15 if nrows == 1 else .09, wspace=.37, hspace=.48)
+        fig.suptitle(f'{family} -- Payload–Accuracy Trade-off', fontsize=17, fontweight='bold', y=.98)
+        for ax, category in zip(axes.flat, categories):
+            points = [r for r in rows if r['category'] == category and r.get('plottable')]
+            _draw_tradeoff_axis(fig, ax, category, None, points, target, xscale, show_legend=False)
+            ax.set_title(CATEGORY_TITLES[category], color=QUESTION_COLORS[category], fontsize=14, fontweight='bold', pad=14)
+        for ax in list(axes.flat)[n:]:
+            ax.set_visible(False)
+        fig.text(.5, .012, 'Low / Medium / High are relative within each question type. Accuracy and payload use the same valid paired samples.', ha='center', fontsize=9, color='#666666')
+        dest = output_dir / family.lower()
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / 'payload_accuracy.png'
+        fig.savefig(path, dpi=300, bbox_inches='tight', facecolor='white')
+        plt.close(fig)
+        print(f'Diagram: {path}')
+        count += 1
+    return count
+
+# ============================================================
+# Category Processing
+# ============================================================
+
+def draw_latency(plt, directory, category, stats):
     directory.mkdir(parents=True, exist_ok=True)
     category_title = CATEGORY_TITLES.get(category, category.replace('_', ' ').title())
     def display_model(name):
@@ -219,7 +1154,7 @@ def chart_set(plt, directory, category, question, device, stats, memory, referen
     from matplotlib.ticker import MaxNLocator
     fig, ax = plt.subplots(figsize=(12, max(3.8, 1.05 * len(xs) + 2.4)))
     fig.subplots_adjust(left=.23, right=.76, top=.86, bottom=.24)
-    fig.suptitle(category_title, fontsize=14, fontweight='bold', y=.97)
+    fig.suptitle(f"{category_title} -- End-to-End Latency Breakdown", fontsize=14, fontweight='bold', y=.97)
     left = [0.] * len(xs)
     small = [[] for _ in xs]
     short_names = {'Qwen classifier': 'Qwen', 'YOLO': 'YOLO', 'VLM': 'VLM',
@@ -262,179 +1197,530 @@ def chart_set(plt, directory, category, question, device, stats, memory, referen
     fig.savefig(directory / 'end_to_end_latency.png', dpi=200, bbox_inches='tight')
     plt.close(fig)
 
-    local_names = []
-    for name, _ in stats:
-        for m in name.split(' + '):
-            if m not in local_names and (m in local_models or m in memory):
-                local_names.append(m)
-    for m in memory:
-        if m not in local_names:
-            local_names.append(m)
 
-    # Independent observed payload maxima, not simultaneous RAM allocations.
-    fields = ('peak_static_payload_bytes', 'peak_runtime_payload_bytes', 'peak_network_payload_bytes')
-    names = ('Peak Static', 'Peak Runtime', 'Peak Network')
-    colors = ('#4777b2', '#e39a38', '#9970ab')
-    fig, mem_ax = plt.subplots(figsize=(12, max(4.0, len(xs)*1.4+2.2)))
-    fig.subplots_adjust(left=.23, right=.76, top=.80, bottom=.20)
-    acc_ax = mem_ax.twiny()
-    width = .32
-    positions = [i-width/2 for i in xs]
-    left = [0.0]*len(xs)
-    totals = [sum(v[f]/1024**2 for f in fields if v[f] is not None) for v in values]
-    axis_max = max(totals+[1])*1.04
-    small = [[] for _ in xs]
-    for field, name, color in zip(fields, names, colors):
-        widths = [v[field]/1024**2 if v[field] is not None else 0.0 for v in values]
-        mem_ax.barh(positions, widths, left=left, height=width, color=color, label=name)
-        for i,w in enumerate(widths):
-            if totals[i] <= 0 or any(values[i][f] is None for f in fields):
-                continue
-            pct = 100*w/totals[i]
-            label = '<0.1%' if 0 < pct < .05 else f'{pct:.1f}%'
-            if w >= .065*axis_max:
-                acc_ax.text(left[i]+w/2, positions[i], label, transform=mem_ax.transData,
-                            zorder=20, ha='center', va='center',
-                            color='white' if name != 'Peak Runtime' else '#20252b', fontsize=9)
-            else:
-                small[i].append(f'{name.removeprefix("Peak ")} {label}')
-        left = [l+w for l,w in zip(left,widths)]
-    accuracy_color = '#319e55'
-    acc_ax.barh([i+width/2 for i,v in enumerate(values) if v['display_accuracy'] is not None],
-                [100*v['display_accuracy'] for v in values if v['display_accuracy'] is not None],
-                height=width,color=accuracy_color,label='Accuracy',zorder=2)
-    for i,v in enumerate(values):
-        note = ('Partial / N/A' if any(v[f] is not None for f in fields) else 'N/A') if any(v[f] is None for f in fields) else '\n'.join(small[i])
-        if note:
-            acc_ax.text(1.025, positions[i], note, transform=acc_ax.get_yaxis_transform(),
-                        ha='left', va='center', fontsize=8, zorder=25, clip_on=False)
-        if v['display_accuracy'] is None:
-            acc_ax.text(1,i+width/2,'N/A',ha='left',va='center',fontsize=8,zorder=25)
-    mem_ax.set_yticks(xs, labels)
-    mem_ax.set_ylim(len(xs)-.48,-.52)
-    mem_ax.set_xlabel('Payload peaks (MiB)')
-    mem_ax.set_xlim(0,axis_max)
-    mem_ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
-    acc_ax.set_xlabel('Accuracy (%)',color=accuracy_color)
-    acc_ax.tick_params(axis='x',labelcolor=accuracy_color)
-    acc_ax.set_xlim(0,100)
-    acc_ax.set_xticks(range(0,101,20))
-    # Payload scale on top, accuracy scale on bottom; retain both axis lines.
-    mem_ax.xaxis.tick_top()
-    mem_ax.xaxis.set_label_position('top')
-    mem_ax.tick_params(axis='x', top=True, labeltop=True, bottom=False, labelbottom=False)
-    acc_ax.xaxis.tick_bottom()
-    acc_ax.xaxis.set_label_position('bottom')
-    acc_ax.tick_params(axis='x', top=False, labeltop=False, bottom=True, labelbottom=True)
-    mem_ax.spines['top'].set_visible(True)
-    mem_ax.spines['bottom'].set_visible(False)
-    acc_ax.spines['top'].set_visible(False)
-    acc_ax.spines['bottom'].set_visible(True)
-    acc_ax.spines['bottom'].set_color(accuracy_color)
-    mem_ax.set_axisbelow(True)
-    mem_ax.grid(axis='x',alpha=.18)
-    handles, legend_labels = mem_ax.get_legend_handles_labels()
-    h,l = acc_ax.get_legend_handles_labels()
-    fig.legend(handles+h,legend_labels+l,loc='lower center',bbox_to_anchor=(.5,.025),ncol=4,frameon=False)
-    fig.suptitle(category_title,fontsize=14,fontweight='bold',y=.98)
-    fig.savefig(directory/'memory_accuracy.png',dpi=200,bbox_inches='tight')
-    plt.close(fig)
-    # Export derived peaks without modifying original calibration history.
-    (directory/'payload_peaks.json').write_text(json.dumps({
-        'category': category, 'unit': 'bytes',
-        'definition': 'Independent maxima of observed per-run payloads; not peak RAM',
-        'models': [{'model': model, 'route': route, **{k:v[k] for k in v if k.startswith('peak_') or k.endswith('_payload_bytes_samples')}} for (model,route),v in stats.items()]
-    },indent=2),encoding='utf-8')
-
-    with (directory/'summary.csv').open('w',newline='',encoding='utf-8') as f:
-        fields=['model_path','route','route_counts','images','runs','latency_n','mean_ms','p95_ms','accuracy_n','accuracy','coverage','display_accuracy','display_accuracy_n','cloud_assumed_n']+list(PARTS)+list(fields)+[f.replace('peak_','')+'_samples' for f in fields]
-        writer=csv.DictWriter(f,fieldnames=fields);writer.writeheader()
-        for (model,route),v in stats.items():
-            writer.writerow({'model_path':model,'route':route,**{k:x for k,x in v.items() if k!='parts'},**(v['parts'] or {})})
-    with (directory/'memory.csv').open('w',newline='',encoding='utf-8') as f:
-        writer=csv.writer(f);writer.writerow(['model','state','samples','mean_mib','max_mib'])
-        for m in local_names:
-            for state in ('cold','warm'):
-                v=memory.get(m,{}).get(state,[])
-                writer.writerow([m,state,len(v),mean(v) if v else '',max(v) if v else ''])
+def latency_summary(runs):
+    full = [r for r in runs if r.get('status') == 'SUCCESS'
+            and r.get('classification_reused') is False
+            and number((r.get('summary') or {}).get('total_latency_ms'))]
+    totals = [r['summary']['total_latency_ms'] for r in full]
+    breakdowns = [latency_parts(r) for r in full]
+    parts = ({k: mean(p[k] for p in breakdowns) for k in PARTS}
+             if full and all(p is not None for p in breakdowns) else None)
+    return {'runs': len(runs), 'route_counts': json.dumps(dict(sorted(Counter(r.get('route', 'UNKNOWN') for r in runs).items()))),
+            'latency_n': len(totals), 'mean_ms': mean(totals) if totals else None,
+            'p95_ms': p95(totals), 'parts': parts}
 
 
-def plot_category(plt, path, category, output, include_incomplete=False):
-    d=json.loads(path.read_text(encoding='utf-8-sig'))
-    if d.get('category') not in (None,category): raise ValueError('JSON category does not match directory')
-    status=d.get('calibration_status','LEGACY / UNVERIFIED')
-    if status not in ('COMPLETE','LEGACY / UNVERIFIED') and not include_incomplete:
-        print(f'SKIP {category}: {status} (use --include-incomplete to inspect)');return False
-    runs=d.get('pipeline_runs',[])
-    ids=Counter(r.get('run_id') for r in runs)
-    grouped=defaultdict(list)
-    for r in runs:
-        if not r.get('run_id') or ids[r['run_id']]!=1:
-            continue
-        if r.get('task_types') != [r.get('task_type')] or not r.get('device_id') or not r.get('question'):
-            continue
-        grouped[(r['device_id'],r['question'],r['task_type'])].append(r)
-    if not grouped: raise ValueError('No uniquely identified single-task pipeline runs')
-    # Use only root arrays: nested question_calibrations duplicate published data.
-    reference=(d.get('compatibility') or {}).get('reference_model')
-    if not reference:
-        refs={ref for r in runs for ref in (r.get('evaluation') or {}).get('reference_models',[])}
-        reference=next(iter(refs)) if len(refs)==1 else 'unknown reference'
-    for (device,question,task), records in sorted(grouped.items()):
-        paths=defaultdict(list)
-        for r in records: paths[candidate(r)].append(r)
-        stats={k:summarize(paths[k],reference) for k in sorted(paths,key=lambda k:(natural_key(k[0]),k[1]))}
-        memory=memory_profiles(d.get('stage_profiles',[]),device,question)
-        dest=output/category
-        if len(grouped)>1:
-            slug=re.sub(r'[^a-zA-Z0-9]+','-',question).strip('-')[:40] or 'question'
-            digest=hashlib.sha256(repr((device,question,task)).encode()).hexdigest()[:8]
-            dest=dest/f'{slug}-{digest}'
-        local_models={model_name(s.get('model') or s.get('model_path')) for r in records for s in r.get('stages',[]) if s.get('stage') in ('yolo_detection','smolvlm_inference')}
-        chart_set(plt,dest,category,question,device,stats,memory,reference,status,METHODS.get(task,'unavailable'),local_models)
-        print(f'OK {category}: {len({r.get("image") for r in records})} images, {len(records)} runs -> {dest}')
-    skipped=len(runs)-sum(len(v) for v in grouped.values())
-    if skipped: print(f'WARNING {category}: skipped {skipped} ambiguous or duplicate runs',file=sys.stderr)
-    return True
+def write_latency_csv(directory, stats):
+    with (directory / 'summary.csv').open('w', newline='', encoding='utf-8') as f:
+        fields = ['model_path', 'route', 'runs', 'route_counts', 'latency_n', 'mean_ms', 'p95_ms'] + list(PARTS)
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        for (model, route), row in stats.items():
+            writer.writerow({'model_path': model, 'route': route,
+                             **{k:v for k,v in row.items() if k != 'parts'}, **(row['parts'] or {})})
 
+
+def plot_category(
+    plt,
+    profile_path,
+    category,
+    output_dir,
+    target,
+    xscale,
+    include_incomplete=False,
+    family_points=None,
+):
+
+    data = json.loads(
+        profile_path.read_text(
+            encoding="utf-8-sig"
+        )
+    )
+
+    if data.get("category") not in (
+        None,
+        category,
+    ):
+
+        raise ValueError(
+            "JSON category does not match "
+            "the requested category"
+        )
+
+    status = data.get(
+        "calibration_status",
+        "LEGACY / UNVERIFIED",
+    )
+
+    if (
+        status not in (
+            "COMPLETE",
+            "LEGACY / UNVERIFIED",
+        )
+        and not include_incomplete
+    ):
+
+        print(
+            f"SKIP {category}: "
+            f"calibration status = {status}"
+        )
+
+        return 0
+
+    reference = resolve_reference(data)
+
+    groups = group_records(data)
+
+    if not groups:
+
+        raise ValueError(
+            "No uniquely identified "
+            "single-task pipeline runs"
+        )
+
+    if reference is None:
+
+        print(
+            f"WARNING {category}: "
+            "reference model is missing or ambiguous"
+        )
+
+    diagrams = 0
+
+    for (
+        device,
+        question,
+        task,
+    ), records in sorted(groups.items()):
+
+        model_groups = group_models(
+            records
+        )
+
+        statistics = []
+
+        for (
+            model,
+            route,
+        ), runs in sorted(
+            model_groups.items(),
+            key=lambda item: (
+                natural_key(item[0][0]),
+                item[0][1],
+            ),
+        ):
+
+            row = summarize_model(
+                model=model,
+                route=route,
+                runs=runs,
+                reference=reference,
+                target=target,
+            )
+
+            statistics.append(row)
+
+        directory = (
+            output_dir / category
+        )
+
+        if len(groups) > 1:
+
+            slug = re.sub(
+                r"[^a-zA-Z0-9]+",
+                "-",
+                question,
+            ).strip("-")[:40]
+
+            slug = slug or "question"
+
+            digest = hashlib.sha256(
+                repr(
+                    (device, question, task)
+                ).encode()
+            ).hexdigest()[:8]
+
+            directory = (
+                directory / f"{slug}-{digest}"
+            )
+
+        directory.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        latency_stats = {k: latency_summary(model_groups[k]) for k in sorted(model_groups, key=lambda k: (natural_key(k[0]), k[1]))}
+        draw_latency(plt, directory, category, latency_stats)
+        write_latency_csv(directory, latency_stats)
+        diagrams += 1
+
+        csv_path = write_csv(
+            directory=directory,
+            category=category,
+            device=device,
+            question=question,
+            task=task,
+            reference=reference,
+            statistics=statistics,
+        )
+
+        print(
+            f"\n========== {category} =========="
+        )
+
+        print(f"Device: {device}")
+        print(f"Question: {question}")
+        print(f"Reference: {reference}")
+        print(f"Calibration status: {status}")
+
+        for row in statistics:
+
+            accuracy = row[
+                "accuracy_percent"
+            ]
+
+            payload = row[
+                "average_total_payload_mib"
+            ]
+
+            accuracy_text = (
+                f"{accuracy:.2f}%"
+                if accuracy is not None
+                else "N/A"
+            )
+
+            payload_text = (
+                f"{payload:,.3f} MiB"
+                if payload is not None
+                else "N/A"
+            )
+
+            print(
+                f"{row['display_model']}: "
+                f"Accuracy={accuracy_text}, "
+                f"Payload={payload_text}, "
+                f"Paired samples="
+                f"{row['paired_samples']}/"
+                f"{row['total_runs']}"
+            )
+
+            if not row["plottable"]:
+
+                print(
+                    "  Excluded from diagram: "
+                    "missing compatible accuracy "
+                    "or complete payload measurement."
+                )
+
+        print(
+            f"CSV: {csv_path}"
+        )
+
+        if family_points is not None:
+            for row in statistics:
+                family_points[row["model_family"]].append({**row, "category": category,
+                    "device": device, "question": question, "task": task})
+
+    return diagrams
+
+
+# ============================================================
+# Command Line
+# ============================================================
+
+def parse_args():
+
+    parser = argparse.ArgumentParser(
+        description=__doc__
+    )
+
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Plot all available categories",
+    )
+
+    parser.add_argument(
+        "--category",
+        nargs="+",
+        action="extend",
+        choices=(
+            CATEGORIES
+            + tuple(CATEGORY_ALIASES)
+        ),
+        default=[],
+    )
+
+    for category in CATEGORIES:
+
+        flags = [
+            "--" + category.replace("_", "-")
+        ]
+
+        if "_" in category:
+
+            flags.append(
+                "--" + category
+            )
+
+        parser.add_argument(
+            *flags,
+            dest="selected",
+            action="append_const",
+            const=category,
+        )
+
+    parser.add_argument(
+        "--profile-dir",
+        type=Path,
+        default=DEFAULT_PROFILE_DIR,
+        help="Calibration root or categories directory",
+    )
+
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+    )
+
+    parser.add_argument(
+        "--accuracy-target",
+        type=float,
+        default=None,
+        help=(
+            "Plot accuracy target as a percentage, "
+            "for example 90 for 90%%"
+        ),
+    )
+
+    parser.add_argument(
+        "--xscale",
+        choices=("linear", "log"),
+        default="linear",
+        help="Payload axis scale",
+    )
+
+    parser.add_argument(
+        "--include-incomplete",
+        action="store_true",
+        help="Include incomplete calibration profiles",
+    )
+
+    args = parser.parse_args()
+
+    selection = (
+        args.category
+        + (args.selected or [])
+    )
+
+    if not selection and not args.all:
+
+        parser.error(
+            "Select --all or --category CATEGORY"
+        )
+
+    if args.accuracy_target is not None:
+
+        if not (
+            0 <= args.accuracy_target <= 100
+        ):
+
+            parser.error(
+                "--accuracy-target must be "
+                "between 0 and 100"
+            )
+
+    return args
+
+
+# ============================================================
+# Main
+# ============================================================
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--all',action='store_true',help='Plot all available categories')
-    parser.add_argument('--category',nargs='+',action='extend',choices=CATEGORIES+('ocr','yolo','vlm','all'),default=[])
-    for category in CATEGORIES:
-        flags=['--'+category.replace('_','-')]
-        if '_' in category: flags.append('--'+category)
-        parser.add_argument(*flags,dest='selected',action='append_const',const=category,help=f'Plot {category}')
-    parser.add_argument('--profile-dir',type=Path,default=ROOT/'outputs'/'jetson_calibration',help='Calibration root, or categories directory')
-    parser.add_argument('--output-dir',type=Path,default=ROOT/'result_diagram')
-    parser.add_argument('--include-incomplete',action='store_true')
-    args=parser.parse_args()
-    selection=args.category+(args.selected or [])
-    if not selection and not args.all: parser.error('Select --all or --category CATEGORY')
-    aliases={'ocr':('text',),'yolo':('existence','counting','listing'),'vlm':('attribute_vlm','text'),'all':CATEGORIES}
-    all_mode=args.all or 'all' in selection
-    wanted=list(CATEGORIES) if all_mode else list(dict.fromkeys(c for name in selection for c in aliases.get(name,(name,))))
-    root=args.profile_dir/'categories' if (args.profile_dir/'categories').is_dir() else args.profile_dir
-    try: plt=setup_plot()
+
+    args = parse_args()
+
+    selection = (
+        args.category
+        + (args.selected or [])
+    )
+
+    all_mode = (
+        args.all or "all" in selection
+    )
+
+    if all_mode:
+
+        categories = list(
+            CATEGORIES
+        )
+
+    else:
+
+        categories = list(
+            dict.fromkeys(
+                category
+                for name in selection
+                for category in CATEGORY_ALIASES.get(
+                    name,
+                    (name,),
+                )
+            )
+        )
+
+    root = args.profile_dir
+
+    if (root / "categories").is_dir():
+
+        root = root / "categories"
+
+    if args.accuracy_target is not None:
+
+        target = (
+            args.accuracy_target / 100
+        )
+
+    else:
+
+        from toolbar.config import ROUTING_MINIMUM_AGREEMENT
+        target = ROUTING_MINIMUM_AGREEMENT
+
+    if target is not None:
+
+        if not number(target) or target > 1:
+
+            print(
+                "ERROR: Invalid configured "
+                "minimum agreement",
+                file=sys.stderr,
+            )
+
+            return 1
+
+    try:
+
+        plt = setup_plot()
+
     except ImportError:
-        print('Install matplotlib: python -m pip install matplotlib',file=sys.stderr);return 1
-    count=0; errors=0
-    for category in wanted:
-        path=root/category/'model_profiles.json'
-        if not path.is_file():
-            print(f'SKIP {category}: missing {path}')
-            if not all_mode: errors+=1
+
+        print(
+            "Install matplotlib using:\n"
+            "python -m pip install matplotlib",
+            file=sys.stderr,
+        )
+
+        return 1
+
+    diagram_count = 0
+    errors = 0
+    family_points = defaultdict(list)
+
+    for category in categories:
+
+        profile_path = (
+            root
+            / category
+            / "model_profiles.json"
+        )
+
+        if not profile_path.is_file():
+
+            print(
+                f"SKIP {category}: "
+                f"missing {profile_path}"
+            )
+
+            if not all_mode:
+
+                errors += 1
+
             continue
+
         try:
-            ok=plot_category(plt,path,category,args.output_dir,args.include_incomplete)
-            count+=int(ok)
-            if not ok and not all_mode: errors+=1
-        except Exception as e:
-            print(f'ERROR {category}: {e}',file=sys.stderr);errors+=1
-    print(f'Finished: {count} categories plotted, {errors} errors.')
-    return int(errors>0 or count==0)
+
+            count = plot_category(
+                plt=plt,
+                profile_path=profile_path,
+                category=category,
+                output_dir=args.output_dir,
+                target=target,
+                xscale=args.xscale,
+                include_incomplete=(
+                    args.include_incomplete
+                ),
+                family_points=family_points,
+            )
+
+            diagram_count += count
+
+            if count == 0 and not all_mode:
+
+                errors += 1
+
+        except Exception as error:
+
+            print(
+                f"ERROR {category}: {error}",
+                file=sys.stderr,
+            )
+
+            errors += 1
+
+    # Export aggregate CSVs for each family, and draw question-type subplots separately for YOLO and VLM.
+    for family in ("YOLO", "VLM", "Cloud", "Other"):
+        rows = family_points.get(family, [])
+        if not rows:
+            continue
+        dest = args.output_dir / family.lower()
+        dest.mkdir(parents=True, exist_ok=True)
+        with (dest / "payload_accuracy.csv").open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+    try:
+        diagram_count += int(draw_family_subplots(
+            plt,
+            args.output_dir,
+            [("YOLO", family_points.get("YOLO", [])), ("VLM", family_points.get("VLM", []))],
+            target,
+            args.xscale,
+        ))
+    except Exception as error:
+        print(f"ERROR family subplot diagram: {error}", file=sys.stderr)
+        errors += 1
+
+    for family in ("Cloud", "Other"):
+        rows = family_points.get(family, [])
+        if not rows:
+            continue
+        dest = args.output_dir / family.lower()
+        try:
+            diagram_count += int(draw_diagram(plt, dest, family, None, rows, target, args.xscale))
+        except Exception as error:
+            print(f"ERROR {family} diagram: {error}", file=sys.stderr)
+            errors += 1
+
+    print(
+        "\n========== Finished =========="
+    )
+
+    print(
+        f"Diagrams generated: {diagram_count}"
+    )
+
+    print(
+        f"Errors: {errors}"
+    )
+
+    return int(
+        errors > 0
+        or diagram_count == 0
+    )
 
 
-if __name__=='__main__':
+if __name__ == "__main__":
+
     sys.exit(main())

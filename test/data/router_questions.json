@@ -1,0 +1,994 @@
+{
+  "schema_version": 1,
+  "title": "Question classification and initial routing benchmark",
+  "language": "en",
+  "annotation_source": "Assistant-authored expectations, fixed before model inference; not independently human-reviewed.",
+  "scope": "Single semantic request per question. Evaluate LocalLLM.understand_task and initial route_task only, before device constraints, detection, crop fallback, or visual answering.",
+  "route_policy": {
+    "existence_counting": "Specific COCO object: DETECTIONS. Unsupported or unspecified target: CLOUD_ANSWER.",
+    "listing": "Global inventory of supported object categories: DETECTIONS. Unsupported restricted target groups: CLOUD_ANSWER.",
+    "attribute_ocr": "Specific COCO target: CROP. Global or unsupported target: FULL_IMAGE.",
+    "complex": "CLOUD_ANSWER."
+  },
+  "annotation_notes": [
+    "Labels express intended semantics, including synonym normalization (for example sofa means couch), not observed Qwen outputs.",
+    "Counting words asks for a quantity; listing written words asks for transcription. Object presence and text reading are distinct intents.",
+    "A prerequisite presence check in a text-reading request is annotated as one OCR task.",
+    "Each question has one expected task; multiple predicted tasks fail exact classification and route accuracy.",
+    "Initial routes describe task routing capability, not image-specific availability or final model choice."
+  ],
+  "cases": [
+    {
+      "id": "existence_01",
+      "question": "Is a dog visible in the photograph?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "dog",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "existence_02",
+      "question": "Is there a bicycle in view?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "bicycle",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "existence_03",
+      "question": "Can you see a traffic light?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "traffic light",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "existence_04",
+      "question": "Does this picture contain a laptop?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "laptop",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "existence_05",
+      "question": "Is a fire hydrant present?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "fire hydrant",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "existence_06",
+      "question": "Do any pedestrians appear in the scene?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "person",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "existence_07",
+      "question": "Can you spot an automobile anywhere?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "car",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "existence_08",
+      "question": "Are there any puppies around?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "dog",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "existence_09",
+      "question": "Is a fridge visible somewhere in the photo?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "refrigerator",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "existence_10",
+      "question": "Tell me whether a television is present.",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "tv",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "existence_11",
+      "question": "Is the scene completely free of cats?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "cat",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "existence_12",
+      "question": "Do you notice a person at all?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "person",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "existence_13",
+      "question": "Is any writing present, regardless of what it says?",
+      "expected_category": "existence",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "writing",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "existence_14",
+      "question": "Is there at least one bus?",
+      "expected_category": "existence",
+      "expected_route": "DETECTIONS",
+      "expected_target": "bus",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "existence_15",
+      "question": "Does the image include a helmet?",
+      "expected_category": "existence",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "helmet",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "existence_16",
+      "question": "Can you see a window?",
+      "expected_category": "existence",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "window",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "existence_17",
+      "question": "Is a violin visible?",
+      "expected_category": "existence",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "violin",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "existence_18",
+      "question": "Is there a traffic cone in the picture?",
+      "expected_category": "existence",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "traffic cone",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "counting_01",
+      "question": "How many dogs are visible?",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "dog",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "counting_02",
+      "question": "Count the bicycles in the picture.",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "bicycle",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "counting_03",
+      "question": "How many bottles can you see?",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "bottle",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "counting_04",
+      "question": "How many traffic lights are there?",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "traffic light",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "counting_05",
+      "question": "Count the people in this photograph.",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "person",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "counting_06",
+      "question": "Give me the total number of automobiles.",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "car",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "counting_07",
+      "question": "What is the number of pedestrians visible here?",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "person",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "counting_08",
+      "question": "Tell me how many puppies appear.",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "dog",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "counting_09",
+      "question": "How many televisions are in view?",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "tv",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "counting_10",
+      "question": "I'd like a count of the chairs.",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "chair",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "counting_11",
+      "question": "Are there two buses or three?",
+      "expected_category": "counting",
+      "expected_route": "DETECTIONS",
+      "expected_target": "bus",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "counting_12",
+      "question": "What is the total count of objects in this scene?",
+      "expected_category": "counting",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "objects",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "counting_13",
+      "question": "How many words are printed on the sign?",
+      "expected_category": "counting",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "words",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "counting_14",
+      "question": "How many distinct object categories can you identify?",
+      "expected_category": "counting",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "object categories",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "counting_15",
+      "question": "How many helmets are visible?",
+      "expected_category": "counting",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "helmet",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "counting_16",
+      "question": "Count all the windows.",
+      "expected_category": "counting",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "window",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "counting_17",
+      "question": "How many violins are in the picture?",
+      "expected_category": "counting",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "violin",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "counting_18",
+      "question": "What is the number of traffic cones?",
+      "expected_category": "counting",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "traffic cone",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "listing_01",
+      "question": "List the objects visible in this photo.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "listing_02",
+      "question": "Which objects can you see?",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "listing_03",
+      "question": "Name the items in the image.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "listing_04",
+      "question": "What kinds of objects are present?",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "listing_05",
+      "question": "Give me a list of the things in view.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "direct"
+    },
+    {
+      "id": "listing_06",
+      "question": "Identify all visible object categories.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "listing_07",
+      "question": "Tell me what objects appear in this scene.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "listing_08",
+      "question": "Enumerate the items you can identify.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "listing_09",
+      "question": "Provide an inventory of the visible objects.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "listing_10",
+      "question": "Which types of things are shown here?",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "paraphrase"
+    },
+    {
+      "id": "listing_11",
+      "question": "What is in this picture?",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "listing_12",
+      "question": "Name the objects, without counting them.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "listing_13",
+      "question": "Which items are present, regardless of their colors?",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "listing_14",
+      "question": "List the object categories rather than individual instances.",
+      "expected_category": "listing",
+      "expected_route": "DETECTIONS",
+      "expected_target": "image",
+      "expected_attribute": null,
+      "variant": "boundary"
+    },
+    {
+      "id": "listing_15",
+      "question": "Which musical instruments are visible?",
+      "expected_category": "listing",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "musical instruments",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "listing_16",
+      "question": "List the tools shown in the photograph.",
+      "expected_category": "listing",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "tools",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "listing_17",
+      "question": "What types of flowers are in view?",
+      "expected_category": "listing",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "flowers",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "listing_18",
+      "question": "Name the kitchen appliances visible here.",
+      "expected_category": "listing",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "kitchen appliances",
+      "expected_attribute": null,
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "attribute_01",
+      "question": "What color is the bicycle?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "bicycle",
+      "expected_attribute": "color",
+      "variant": "direct"
+    },
+    {
+      "id": "attribute_02",
+      "question": "Describe the appearance of the dog.",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "dog",
+      "expected_attribute": "appearance",
+      "variant": "direct"
+    },
+    {
+      "id": "attribute_03",
+      "question": "What shape is the bottle?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "bottle",
+      "expected_attribute": "shape",
+      "variant": "direct"
+    },
+    {
+      "id": "attribute_04",
+      "question": "What is the person wearing?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "person",
+      "expected_attribute": "clothing",
+      "variant": "direct"
+    },
+    {
+      "id": "attribute_05",
+      "question": "What color is the traffic light housing?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "traffic light",
+      "expected_attribute": "color",
+      "variant": "direct"
+    },
+    {
+      "id": "attribute_06",
+      "question": "Tell me the automobile's color.",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "car",
+      "expected_attribute": "color",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "attribute_07",
+      "question": "Describe how the sofa looks.",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "couch",
+      "expected_attribute": "appearance",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "attribute_08",
+      "question": "What shade is the umbrella?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "umbrella",
+      "expected_attribute": "color",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "attribute_09",
+      "question": "How would you describe the appearance of the backpack?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "backpack",
+      "expected_attribute": "appearance",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "attribute_10",
+      "question": "What does the chair look like?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "chair",
+      "expected_attribute": "appearance",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "attribute_11",
+      "question": "Is the bus red or blue?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "bus",
+      "expected_attribute": "color",
+      "variant": "boundary"
+    },
+    {
+      "id": "attribute_12",
+      "question": "Does the banana look ripe?",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "banana",
+      "expected_attribute": "ripeness",
+      "variant": "boundary"
+    },
+    {
+      "id": "attribute_13",
+      "question": "Describe the book's cover design without reading its words.",
+      "expected_category": "attribute",
+      "expected_route": "CROP",
+      "expected_target": "book",
+      "expected_attribute": "appearance",
+      "variant": "boundary"
+    },
+    {
+      "id": "attribute_14",
+      "question": "What color is the sign, without reading its message?",
+      "expected_category": "attribute",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "sign",
+      "expected_attribute": "color",
+      "variant": "boundary"
+    },
+    {
+      "id": "attribute_15",
+      "question": "What color is the curtain?",
+      "expected_category": "attribute",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "curtain",
+      "expected_attribute": "color",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "attribute_16",
+      "question": "Describe the texture of the cloth.",
+      "expected_category": "attribute",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "cloth",
+      "expected_attribute": "texture",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "attribute_17",
+      "question": "What shape is the helmet?",
+      "expected_category": "attribute",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "helmet",
+      "expected_attribute": "shape",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "attribute_18",
+      "question": "What color is the violin?",
+      "expected_category": "attribute",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "violin",
+      "expected_attribute": "color",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "ocr_01",
+      "question": "Read all visible text in this image.",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "image",
+      "expected_attribute": "text",
+      "variant": "direct"
+    },
+    {
+      "id": "ocr_02",
+      "question": "Transcribe the words on the bus.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "bus",
+      "expected_attribute": "text",
+      "variant": "direct"
+    },
+    {
+      "id": "ocr_03",
+      "question": "What is written on the bottle?",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "bottle",
+      "expected_attribute": "text",
+      "variant": "direct"
+    },
+    {
+      "id": "ocr_04",
+      "question": "Read the title printed on the book.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "book",
+      "expected_attribute": "text",
+      "variant": "direct"
+    },
+    {
+      "id": "ocr_05",
+      "question": "Extract the text displayed on the laptop.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "laptop",
+      "expected_attribute": "text",
+      "variant": "direct"
+    },
+    {
+      "id": "ocr_06",
+      "question": "Tell me the wording on the refrigerator.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "refrigerator",
+      "expected_attribute": "text",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "ocr_07",
+      "question": "What does the cell phone display say?",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "cell phone",
+      "expected_attribute": "text",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "ocr_08",
+      "question": "Copy the lettering visible on the truck.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "truck",
+      "expected_attribute": "text",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "ocr_09",
+      "question": "Give me the words printed on the umbrella.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "umbrella",
+      "expected_attribute": "text",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "ocr_10",
+      "question": "Please transcribe the writing in the photograph.",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "image",
+      "expected_attribute": "text",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "ocr_11",
+      "question": "List the words printed on the poster.",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "poster",
+      "expected_attribute": "text",
+      "variant": "boundary"
+    },
+    {
+      "id": "ocr_12",
+      "question": "If a bottle is visible, read the words on its label.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "bottle",
+      "expected_attribute": "text",
+      "variant": "boundary"
+    },
+    {
+      "id": "ocr_13",
+      "question": "What does the sign say, rather than what color it is?",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "sign",
+      "expected_attribute": "text",
+      "variant": "boundary"
+    },
+    {
+      "id": "ocr_14",
+      "question": "Read the text on the bus if one is present.",
+      "expected_category": "ocr",
+      "expected_route": "CROP",
+      "expected_target": "bus",
+      "expected_attribute": "text",
+      "variant": "boundary"
+    },
+    {
+      "id": "ocr_15",
+      "question": "Transcribe the handwritten note.",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "note",
+      "expected_attribute": "text",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "ocr_16",
+      "question": "Read the wording on the receipt.",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "receipt",
+      "expected_attribute": "text",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "ocr_17",
+      "question": "What is written on the cardboard box?",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "cardboard box",
+      "expected_attribute": "text",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "ocr_18",
+      "question": "Extract the text from the wall poster.",
+      "expected_category": "ocr",
+      "expected_route": "FULL_IMAGE",
+      "expected_target": "poster",
+      "expected_attribute": "text",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "complex_01",
+      "question": "What is the dog doing?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "dog",
+      "expected_attribute": "action",
+      "variant": "direct"
+    },
+    {
+      "id": "complex_02",
+      "question": "Describe the person's activity.",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "person",
+      "expected_attribute": "action",
+      "variant": "direct"
+    },
+    {
+      "id": "complex_03",
+      "question": "Where is the bicycle relative to the car?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "image",
+      "expected_attribute": "spatial_relationship",
+      "variant": "direct"
+    },
+    {
+      "id": "complex_04",
+      "question": "What is the weather like in this scene?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "image",
+      "expected_attribute": "weather",
+      "variant": "direct"
+    },
+    {
+      "id": "complex_05",
+      "question": "What might happen next?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "image",
+      "expected_attribute": "future outcome",
+      "variant": "direct"
+    },
+    {
+      "id": "complex_06",
+      "question": "Explain how the people are interacting.",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "person",
+      "expected_attribute": "interaction",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "complex_07",
+      "question": "Describe what is happening in this photograph.",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "image",
+      "expected_attribute": "activity",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "complex_08",
+      "question": "What clues suggest that the street is busy?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "image",
+      "expected_attribute": "reasoning",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "complex_09",
+      "question": "Why might the person be carrying an umbrella?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "person",
+      "expected_attribute": "reasoning",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "complex_10",
+      "question": "What could happen if the bicycle keeps moving?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "bicycle",
+      "expected_attribute": "future outcome",
+      "variant": "paraphrase"
+    },
+    {
+      "id": "complex_11",
+      "question": "Is the person riding the bicycle?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "person",
+      "expected_attribute": "action",
+      "variant": "boundary"
+    },
+    {
+      "id": "complex_12",
+      "question": "Is the cat under the table?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "cat",
+      "expected_attribute": "spatial_relationship",
+      "variant": "boundary"
+    },
+    {
+      "id": "complex_13",
+      "question": "Which object is closest to the person?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "image",
+      "expected_attribute": "spatial_relationship",
+      "variant": "boundary"
+    },
+    {
+      "id": "complex_14",
+      "question": "Are the people waiting for the bus?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "person",
+      "expected_attribute": "action",
+      "variant": "boundary"
+    },
+    {
+      "id": "complex_15",
+      "question": "What is the robot doing?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "robot",
+      "expected_attribute": "action",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "complex_16",
+      "question": "Why is the kite tangled in the tree?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "kite",
+      "expected_attribute": "reasoning",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "complex_17",
+      "question": "What could happen if the ladder falls?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "ladder",
+      "expected_attribute": "future outcome",
+      "variant": "unsupported_target"
+    },
+    {
+      "id": "complex_18",
+      "question": "How is the musician using the violin?",
+      "expected_category": "complex",
+      "expected_route": "CLOUD_ANSWER",
+      "expected_target": "musician",
+      "expected_attribute": "action",
+      "variant": "unsupported_target"
+    }
+  ]
+}

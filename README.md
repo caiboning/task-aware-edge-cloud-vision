@@ -127,6 +127,75 @@ The Qwen classifier requires `llama-cpp-python` and the `Qwen3-0.6B-Q4_0.gguf` w
 
 Qwen routes requests based on semantic intent rather than fixed English keywords. There is no separate `cloud` task category: `complex` is the catch-all category and uses DeepSeek.
 
+## Question Classification and Initial Router Test
+
+`test_router.py` evaluates the real local Qwen3-0.6B classifier followed by the
+existing `route_task()` function. The fixed dataset in
+[`test/data/router_questions.json`](test/data/router_questions.json) contains
+108 English questions: 18 each for existence, counting, listing, attribute, OCR,
+and complex. Expected categories, targets, properties, and initial routes were
+authored before inference. Each category includes direct questions, paraphrases,
+boundary cases, and unsupported targets. These are assistant-authored test labels,
+not an independently reviewed benchmark or image-answer ground truth.
+
+```bash
+# Use the same Python environment as main.py. Loads Qwen once for all 108 questions.
+python test_router.py
+
+# Optional short run or an explicit new output directory.
+python test_router.py --limit 6
+python test_router.py --output-dir outputs/router_test/my_run
+
+# Evaluate the separate 36-question set after fixing the prompt candidate.
+python test_router.py --dataset test/data/router_questions_holdout.json
+
+# Offline tests for labels, score accounting, and report generation; no inference.
+python -m unittest test.test_router_benchmark test.test_qwen_prompt \
+  test.test_ocr_target_normalization -q
+```
+
+Each run creates a new directory under `outputs/router_test/`. `results.csv`
+compares expected/predicted categories and routes for every question;
+`mistakes.csv` contains failures. `report.txt` and `summary.json` give overall and
+per-category accuracy. Classification and route confusion matrices are saved as
+CSV, PNG, and SVG. `results.json` retains task plans, initial decisions, raw model
+responses, timings, and errors. `results.jsonl` checkpoints each completed
+question. `questions.json` preserves the labels used; `metadata.json` records
+dataset, prompt, and source hashes, model settings, and the Git commit.
+Plots show only the six semantic categories or four routes, without `MULTIPLE`
+and `ERROR` columns. Those failures remain in CSV/JSON statistics and accuracy
+denominators.
+
+Classification accuracy and route accuracy are calculated independently. A wrong
+category can still select the expected route; joint accuracy requires both to be
+correct. Each question has one expected semantic task, so multiple predicted
+tasks and inference errors count as failures rather than being dropped. A separate
+oracle-route diagnostic feeds annotated categories/targets to the same router to
+help distinguish classification/target-extraction failures from routing failures.
+
+This test measures the initial semantic route before device constraints, model
+selection, target detection, or crop fallback. It does not run image inference or
+call cloud APIs, and its profiling records do not enter calibration histories.
+Question labels, classifier prompts, and production routing logic are not tuned
+automatically based on benchmark predictions. Exit code 1 indicates an incomplete
+run or an inference error; ordinary classification mistakes are measured results.
+
+The classifier prompt in `models/Qwen/llm.py` includes full JSON examples and
+distinguishes object names (listing), object presence (existence), numerical counts,
+static properties, written content, and actions/relationships/weather (complex).
+It requests singular canonical targets such as `person`, `traffic light`, and
+`couch`, preserves restricted groups such as tools/flowers, and distinguishes one
+conditional request from multiple independent requests. A relationship involving
+several objects still requests one answer. The JSON schema, generation settings,
+target-normalization code, and router rules remain the same.
+
+The 108-question set is now a development/regression set used to diagnose prompt
+failures. `router_questions_holdout.json` contains 36 separately authored questions
+(six per category), fixed before the prompt revision. Prompt examples do not copy
+questions from either dataset. Evaluate a fixed candidate on the separate set;
+keep prior runs and report both improvements and regressions. Development-set
+accuracy alone does not establish performance on new questions.
+
 ## Device-Aware Routing
 
 ### Shared accuracy and existing calibration records
