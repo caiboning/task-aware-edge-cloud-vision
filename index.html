@@ -181,14 +181,15 @@
     <header class="topbar" id="top">
       <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true">VQ</span>Task-Aware Visual QA</a>
       <nav aria-label="Main navigation">
-        <a href="#approach">System</a><a href="#selection">Model selection</a><a href="#results">Results</a><a href="#measurement">Metrics</a><a href="#reproduce">Reproduce</a>
+        <a href="#approach">System</a><a href="#selection">Model selection</a><a href="#results">Results</a><a href="#measurement">Metrics</a><a href="#reproduce">Reproduce</a><a href="#conclusion">Conclusion</a><a href="#team">Team</a><a href="#references">References</a>
       </nav>
     </header>
 
     <div class="hero" aria-labelledby="page-title">
       <div>
-        <p class="eyebrow">UCLA ECE M202A · Physical AI</p>
+        <p class="eyebrow">UCLA ECE M202A · Fall 2026 · Physical AI</p>
         <h1 id="page-title">Task-aware vision.<br>Measured at the edge.</h1>
+        <p><strong>Task-Aware Edge-to-Cloud Visual Communication for Physical AI</strong><br>Boning Cai · Zitong Sun</p>
         <p class="hero-copy">Understand the question, choose what to process locally, and send only the visual information the task needs. Explore our edge-to-cloud pipeline and its measured Jetson tradeoffs.</p>
         <div class="actions"><a class="button" href="#results">Explore the results ↓</a><a class="button secondary" href="https://github.com/caiboning/task-aware-edge-cloud-vision">View the project ↗</a></div>
       </div>
@@ -295,6 +296,19 @@ python test_router.py \
   --dataset test/data/router_questions_holdout.json</code></pre><p class="note">Labels are assistant-authored. Error and multiple-task predictions remain in accuracy denominators even when hidden from matrix figures.</p></article>
         </div>
         <div class="resource-links"><a href="README.md">Setup &amp; calibration guide</a><a href="plot_results.py">Plotting source</a><a href="test/data/router_questions.json">Router question dataset</a><a href="https://github.com/caiboning/task-aware-edge-cloud-vision">GitHub repository ↗</a></div>
+      </section>
+      <section id="conclusion" aria-labelledby="conclusion-title">
+        <div class="section-heading"><div><p class="section-kicker">06 / Conclusion</p><h2 id="conclusion-title">Benefits are task-dependent.</h2></div><p>Local execution eliminates network transmission during answering, and YOLO11n reduces mean listing latency by 44.8% against direct cloud inference. Classification overhead and limited local model accuracy can offset these benefits. The results characterize calibration candidates rather than independent end-to-end automatic routing performance; aggregate payload reduction is not established.</p></div>
+      </section>
+
+      <section id="team" aria-labelledby="team-title">
+        <div class="section-heading"><div><p class="section-kicker">07 / Team</p><h2 id="team-title">Individual contributions.</h2></div></div>
+        <div class="grid-2"><article class="card selection-card"><h3>Zitong Sun</h3><ul><li>Local model integration and inference pipeline</li><li>Device-aware routing and calibration</li><li>Resource and payload profiling</li><li>Task-specific accuracy metrics and scoring</li><li>OCR dual validation and pipeline integration</li></ul></article><article class="card selection-card"><h3>Boning Cai</h3><ul><li>Cloud inference pipeline integration</li><li>Cloud baseline benchmarking and evaluation</li><li>Jetson calibration and performance profiling</li><li>Routing strategy testing and optimization</li><li>Experimental visualization and website development</li></ul></article></div>
+      </section>
+
+      <section id="references" aria-labelledby="references-title">
+        <div class="section-heading"><div><p class="section-kicker">08 / References &amp; resources</p><h2 id="references-title">Papers and project materials.</h2></div></div>
+        <div class="card selection-card"><ol><li>Ahmed Šabanović, Paul Joe Maliakel, and Ivona Brandić. INAR-VL: Input-Aware Routing for Edge–Cloud Vision–Language Inference. arXiv:2605.18853, 2026. <a href="https://arxiv.org/abs/2605.18853">Paper</a>.</li><li>Zian Wang et al. Task-Aware Cloud-End Offloading for Vision-Language Model Serving via Dynamic Modality-Specific Adapter Scheduling. WWW ’26, 2026. <a href="https://doi.org/10.1145/3774904.3792127">Paper</a>.</li></ol><h3>External components</h3><p>Our project integrates pretrained Qwen3, Qwen3-VL, Ultralytics YOLO, PP-OCRv3, Ollama and the DeepSeek API. The task routing, calibration, scoring and pipeline integration are project implementations. See the <a href="README.md">README</a> for model assets and setup.</p><div class="resource-links"><a href="https://github.com/caiboning/task-aware-edge-cloud-vision">Source code</a><a href="README.md">Reproduction guide</a></div></div>
       </section>
     </main>
     <footer><span>UCLA ECE M202A · Task-Aware Edge-to-Cloud Visual QA</span><a href="#top">Back to top ↑</a></footer>
