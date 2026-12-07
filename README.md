@@ -4,6 +4,10 @@ This project answers image questions using local detection, a local vision-langu
 
 The experiments compare task accuracy against a DeepSeek reference, end-to-end latency, model storage, runtime data payload, and network payload. Reference agreement is not human-annotated ground-truth accuracy.
 
+## Commit attribution
+
+In this project's commit history, **Jason Wu** is a Git author-name alias used by **caiboning**. The earlier name came from the shared development machine's Git configuration; those contributions should be attributed to **caiboning**.
+
 ## Project layout
 
 | Entry point or directory | Purpose |
