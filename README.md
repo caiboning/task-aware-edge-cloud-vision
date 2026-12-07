@@ -1,12 +1,18 @@
 # Task-Aware Edge-to-Cloud Visual Communication for Physical AI
 
+**Course:** ECE M202A — Fall 2026  
+**Team Members:** Boning Cai, Zitong Sun  
+**Project Website:** https://caiboning.github.io/task-aware-edge-cloud-vision/
+
 This project answers image questions using local detection, a local vision-language model (VLM), or a cloud model. A local Qwen question classifier identifies the task and target; the router selects what to process locally and what to transmit. Device-aware routing additionally uses measured resource requirements and historical task accuracy.
 
 The experiments compare task accuracy against a DeepSeek reference, end-to-end latency, model storage, runtime data payload, and network payload. Reference agreement is not human-annotated ground-truth accuracy.
 
 ## Commit attribution
 
-In this project's commit history, **Jason Wu** is a Git author-name alias used by **caiboning**. The earlier name came from the shared development machine's Git configuration; those contributions should be attributed to **caiboning**.
+In this project's commit history, **Jason Wu** is a Git author-name alias used by **caiboning**. The earlier name came from the shared development machine's Git configuration; those contributions should be attributed to **caiboning** belong to Boning Cai ([GitHub](https://github.com/caiboning)).
+
+Commits authored under `szitong023` belong to Zitong Sun ([GitHub](https://github.com/szitong023)).
 
 ## Project layout
 
@@ -16,16 +22,15 @@ In this project's commit history, **Jason Wu** is a Git author-name alias used b
 | `jetson_validate.py` | Calibrate, validate, and publish category profiles on Jetson |
 | `PC_validate.py` | PC VLM calibration entry point using the shared validation framework |
 | `test_router.py` | Evaluate question classification and initial routing against annotated questions |
-| `plot_result_diagram.py` | Generate payload/accuracy and latency diagrams from saved profiles |
+| `plot_results.py` | Generate payload/accuracy and latency diagrams from saved profiles |
 | `migrate_accuracy.py` | Recalculate historical accuracy from saved paired answers |
 | `toolbar/` | Configuration, routing, profiling, scoring, and calibration publication |
 | `pipeline_utils/` | Task execution, model management, routing integration, and OCR validation |
 | `models/` | Qwen classifier, YOLO, local VLM client, OCR detector, and DeepSeek client |
 | `test/` | Unit tests, diagnostic scripts, and router question datasets |
-| `data/images_test/` | Default main-pipeline and calibration images |
-| `data/images_test_all/` | Default validation images; can also be supplied to calibration or main |
+| `data/images_test_all/` | Default images dataset for inference, calibration, and validation |
 
-Run the commands below from the repository root. Python dependencies do not include model weights, input images, or the Ollama server.
+Run the commands below from the repository root. Python dependencies do not include model weights or the Ollama server. For a fresh clone, use the included `data/images_test_all/` directory explicitly in the commands below.
 
 ## Environment and installation
 
@@ -116,7 +121,7 @@ python main.py --strategy fixed --mode normal \
 
 # Full-image local OCR with an explicitly selected VLM.
 python main.py --strategy fixed --mode normal \
-  --question "Read text" --vlm-model qwen3-vl:2b-instruct
+  --question "Read text" --vlm-model qwen3-vl:2b-instruct --image-dir data/images_test_all
 
 # Compare three YOLO models and the cloud reference.
 python main.py --strategy fixed --mode benchmark --compare-yolo \
@@ -124,7 +129,7 @@ python main.py --strategy fixed --mode benchmark --compare-yolo \
 
 # Full-image cloud answers only.
 python main.py --strategy cloud-only --mode normal \
-  --question "What might happen next in this scene?"
+  --question "What might happen next in this scene?" --image-dir data/images_test_all
 ```
 
 | Option | Meaning |
@@ -182,7 +187,7 @@ python main.py --strategy device-aware --mode normal \
   --image-dir data/images_test_all --profile-dir outputs/jetson_calibration
 
 python main.py --strategy device-aware --mode normal --network available \
-  --question "What color is the car?" --profile-dir outputs/jetson_calibration
+  --question "What color is the car?" --image-dir data/images_test_all --profile-dir outputs/jetson_calibration
 ```
 
 `main.py` selects the published `categories/<category>/model_profiles.json` by task and planned route. It does not search for the newest question directory and does not perform calibration. Compatible questions can reuse category evidence; they need not match the calibration question verbatim. Calibration snapshots remain separate from new runtime records.
@@ -218,18 +223,18 @@ The YOLO candidates are YOLO11n, YOLO11s, and YOLOv8n. Category group `yolo` mea
 
 ```bash
 # Existence, counting, and listing; each category runs all three detectors.
-python jetson_validate.py --category yolo --stage check
-python jetson_validate.py --category yolo --stage calibrate
-python jetson_validate.py --category yolo --stage validate
+python jetson_validate.py --category yolo --stage check --cal-dir data/images_test_all --eval-dir data/images_test_all
+python jetson_validate.py --category yolo --stage calibrate --cal-dir data/images_test_all
+python jetson_validate.py --category yolo --stage validate --eval-dir data/images_test_all
 
 # Local VLM categories.
-python jetson_validate.py --category vlm --stage calibrate
-python jetson_validate.py --category vlm --stage validate
+python jetson_validate.py --category vlm --stage calibrate --cal-dir data/images_test_all
+python jetson_validate.py --category vlm --stage validate --eval-dir data/images_test_all
 
 # Crop categories are selected separately.
-python jetson_validate.py --category attribute_yolo --stage calibrate
-python jetson_validate.py --category text_yolo --stage calibrate
-python jetson_validate.py --category text_yolo --stage validate
+python jetson_validate.py --category attribute_yolo --stage calibrate --cal-dir data/images_test_all
+python jetson_validate.py --category text_yolo --stage calibrate --cal-dir data/images_test_all
+python jetson_validate.py --category text_yolo --stage validate --eval-dir data/images_test_all
 ```
 
 Calibration defaults to `data/images_test`; validation defaults to `data/images_test_all`. To calibrate on all available images, supply the directory explicitly:
@@ -240,7 +245,7 @@ python jetson_validate.py --category yolo --stage calibrate \
 
 python jetson_validate.py --category counting --stage all \
   --question "How many cars are in the image?" \
-  --cal-dir data/images_test --eval-dir data/images_test_all
+  --cal-dir data/images_test_all --eval-dir data/images_test_all
 ```
 
 The directories may overlap. Such validation is a routing/runtime check, not a held-out accuracy experiment. Calibration checks the image inventory and records hashes; changing the directory contents changes the experiment.
@@ -250,11 +255,11 @@ Resource measurements use at least three repetitions (`--repetitions 3` by defau
 For PC VLM calibration:
 
 ```bash
-python PC_validate.py --category vlm --stage check
-python PC_validate.py --category vlm --stage calibrate
-python PC_validate.py --category vlm --stage validate
+python PC_validate.py --category vlm --stage check --cal-dir data/images_test_all --eval-dir data/images_test_all
+python PC_validate.py --category vlm --stage calibrate --cal-dir data/images_test_all
+python PC_validate.py --category vlm --stage validate --eval-dir data/images_test_all
 python main.py --strategy device-aware --mode normal --question "Read text" \
-  --profile-dir outputs/pc_calibration
+  --image-dir data/images_test_all --profile-dir outputs/pc_calibration
 ```
 
 PC calibration uses Qwen3-VL 2B/4B/8B and a separate profile root. Existing resource measurements cover system RAM; independent GPU VRAM requirements are not verified by that workflow. Device/model/settings compatibility checks still apply.
@@ -370,16 +375,16 @@ Classification accuracy and route accuracy are scored separately; joint accuracy
 No inference is needed to generate diagrams from saved category profiles:
 
 ```bash
-python plot_result_diagram.py --all
-python plot_result_diagram.py --category existence counting listing
-python plot_result_diagram.py --category text text_yolo --accuracy-target 90
-python plot_result_diagram.py --all \
+python plot_results.py --all
+python plot_results.py --category existence counting listing
+python plot_results.py --category text text_yolo --accuracy-target 90
+python plot_results.py --all \
   --profile-dir outputs/pc_calibration --output-dir result_diagram_pc
 ```
 
 The default input root is `outputs/jetson_calibration`; the default output is `result_diagram/`. Select `--all` or at least one category. Incomplete profiles are skipped unless `--include-incomplete` is supplied; that flag only affects plotting and does not publish or enable them for routing.
 
-Per-category outputs include `end_to_end_latency.png`, `summary.csv`, and `payload_accuracy.csv`. YOLO/VLM family directories contain combined `payload_accuracy.png`, `payload_accuracy.csv`, and `end_to_end_latency.png` when compatible data exists. Separate question/device groups may have additional subdirectories.
+Generated figures and CSV files are organized under `result_diagram/cloud_comparison/`, `result_diagram/payload_accuracy/`, and `result_diagram/f1/`. The exported results can be inspected without inference. Regenerating plots requires saved calibration records under `outputs/`, which is ignored by Git.
 
 The payload/accuracy plots use stored report `accuracy_score`; OCR plotted F1 is **not necessarily the Validated F1 used for local VLM selection**. Missing scores/payload measurements are not converted to zeros. Valid zero scores are retained. CSV files contain measured payload values; `--accuracy-target` is a percentage for display, not a router constraint.
 
