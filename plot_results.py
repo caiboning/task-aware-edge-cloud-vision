@@ -1470,30 +1470,80 @@ def plot_f1(plt, root, categories, out, include_incomplete):
         if data.get('calibration_status') not in (None, 'COMPLETE', 'LEGACY / UNVERIFIED') and not include_incomplete:
             continue
         reference = resolve_reference(data)
-        for (device, question, task), runs in sorted(group_records(data).items()):
+        groups = group_records(data)
+        has_validated_metric = category == 'text'
+        for (device, question, task), runs in sorted(groups.items()):
             if task != 'TEXT':
                 continue
             rows = []
-            for (model_id, route), records in sorted(group_models(runs).items(), key=lambda item: natural_key(item[0][0])):
-                scores = [s for r in records if (s := valid_accuracy(r, reference)) is not None]
-                if scores:
-                    rows.append(dict(model=display_model_name(model_id), device=device, question=question, reference=reference, mean_word_f1=mean(scores), valid_samples=len(scores), total_runs=len(records)))
+            model_groups = sorted(group_models(runs).items(),
+                                  key=lambda item: natural_key(item[0][0]))
+            for (model_id, _), records in model_groups:
+                primary_scores = []
+                validated_scores = []
+                for run in records:
+                    primary = valid_accuracy(run, reference)
+                    if primary is None:
+                        continue
+                    primary_scores.append(primary)
+                    evaluation = run['evaluation']
+                    if has_validated_metric and evaluation.get('included_in_validated_accuracy') is True:
+                        validated = evaluation.get('validated_accuracy_score')
+                        if number(validated) and validated <= 1:
+                            validated_scores.append(validated)
+                if not primary_scores:
+                    continue
+                rows.append(dict(
+                    model=display_model_name(model_id), device=device,
+                    question=question, reference=reference,
+                    mean_word_f1=mean(primary_scores), valid_samples=len(primary_scores),
+                    total_runs=len(records),
+                    mean_validated_word_f1=mean(validated_scores) if validated_scores else None,
+                    validated_samples=len(validated_scores) if has_validated_metric else None,
+                ))
             if not rows:
                 continue
             dest = out / category
-            if len(group_records(data)) > 1:
+            if len(groups) > 1:
                 dest /= hashlib.sha256(repr((device, question, task)).encode()).hexdigest()[:8]
             dest.mkdir(parents=True, exist_ok=True)
             with (dest / 'f1.csv').open('w', newline='', encoding='utf-8') as h:
-                w = csv.DictWriter(h, fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
-            fig, ax = plt.subplots(figsize=(9, max(3.2, .65*len(rows)+1.6)))
-            values = [100*r['mean_word_f1'] for r in rows]
-            ax.barh([r['model'] for r in rows], values, color=QUESTION_COLORS[category], height=.55)
-            for i, value in enumerate(values):
-                ax.text(value+1, i, f'{value:.1f}%', va='center')
-            ax.invert_yaxis(); ax.set_xlim(0, 112); ax.set_xticks(range(0,101,20)); ax.set_xlabel('Mean stored word-level F1 (%)')
-            ax.set_title(CATEGORY_TITLES[category] + ' -- Word-level F1'); ax.grid(axis='x', alpha=.2); ax.set_axisbelow(True)
-            fig.tight_layout(); fig.savefig(dest/'f1.png', dpi=300, bbox_inches='tight'); plt.close(fig)
+                writer = csv.DictWriter(h, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+
+            fig, ax = plt.subplots(figsize=(10, max(3.8, .85 * len(rows) + 2)))
+            series = [('Primary F1 · valid scored samples', 'mean_word_f1', 'valid_samples',
+                       -.18 if has_validated_metric else 0, '#4777b2')]
+            if has_validated_metric:
+                series.append(('Validated F1 · Dual Validation subset',
+                               'mean_validated_word_f1', 'validated_samples', .18, '#319e89'))
+            try:
+                for label, value_key, count_key, offset, color in series:
+                    for i, row in enumerate(rows):
+                        value = row[value_key]
+                        n = row[count_key]
+                        y = i + offset
+                        if value is not None:
+                            ax.barh(y, 100 * value, height=.30, color=color)
+                        text = f'{100 * value:.1f}% · n={n}' if value is not None else f'N/A · n={n}'
+                        ax.text(100 * (value or 0) + 1.2, y, text, va='center', fontsize=9)
+                from matplotlib.patches import Patch
+                ax.legend(handles=[Patch(color=color, label=label)
+                                   for label, _, _, _, color in series],
+                          loc='lower left', bbox_to_anchor=(0, 1.01), frameon=False)
+                ax.set_yticks(range(len(rows)), [row['model'] for row in rows])
+                ax.set_ylim(len(rows) - .5, -.5)
+                ax.set_xlim(0, 123)
+                ax.set_xticks(range(0, 101, 20))
+                ax.set_xlabel('Mean word-level F1 (%)')
+                ax.grid(axis='x', alpha=.2)
+                ax.set_axisbelow(True)
+                fig.suptitle(CATEGORY_TITLES[category] + ' — Word-level F1', fontweight='bold')
+                fig.tight_layout()
+                fig.savefig(dest / 'f1.png', dpi=300, bbox_inches='tight')
+            finally:
+                plt.close(fig)
             count += 1
     return count
 

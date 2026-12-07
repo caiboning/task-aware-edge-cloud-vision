@@ -1,4 +1,4 @@
-model,device,question,reference,mean_word_f1,valid_samples,total_runs
-YOLO11n,ubuntu,Read the text on the bus.,deepseek-flash,0.9821428571428571,128,128
-YOLO11s,ubuntu,Read the text on the bus.,deepseek-flash,0.9832589285714286,128,128
-YOLOv8n,ubuntu,Read the text on the bus.,deepseek-flash,0.9743303571428571,128,128
+model,device,question,reference,mean_word_f1,valid_samples,total_runs,mean_validated_word_f1,validated_samples
+YOLO11n,ubuntu,Read the text on the bus.,deepseek-flash,0.9821428571428571,128,128,,
+YOLO11s,ubuntu,Read the text on the bus.,deepseek-flash,0.9832589285714286,128,128,,
+YOLOv8n,ubuntu,Read the text on the bus.,deepseek-flash,0.9743303571428571,128,128,,

@@ -1,5 +1,5 @@
-model,device,question,reference,mean_word_f1,valid_samples,total_runs
-Qwen3-VL 2B,ubuntu,Read text,deepseek-flash,0.651359728932466,128,128
-Qwen3-VL 4B,ubuntu,Read text,deepseek-flash,0.7321809981276893,128,128
-Qwen3-VL 8B,ubuntu,Read text,deepseek-flash,0.7376564407814408,128,128
-Qwen3-VL 32B,ubuntu,Read text,deepseek-flash,0.7316080386293051,128,128
+model,device,question,reference,mean_word_f1,valid_samples,total_runs,mean_validated_word_f1,validated_samples
+Qwen3-VL 2B,ubuntu,Read text,deepseek-flash,0.651359728932466,128,128,0.7086842985921464,116
+Qwen3-VL 4B,ubuntu,Read text,deepseek-flash,0.7321809981276893,128,128,0.7914053765000924,118
+Qwen3-VL 8B,ubuntu,Read text,deepseek-flash,0.7376564407814408,128,128,0.7984617471796959,117
+Qwen3-VL 32B,ubuntu,Read text,deepseek-flash,0.7316080386293051,128,128,0.7748263523157032,120
